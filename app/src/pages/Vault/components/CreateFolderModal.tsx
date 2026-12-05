@@ -14,6 +14,7 @@ import {
 interface CreateFolderModalProps {
   open: boolean;
   parentId: string | null;
+  defaultAccessMode?: FolderAccessMode;
   editFolder?: FolderItem | null;
   onClose: () => void;
 }
@@ -21,6 +22,7 @@ interface CreateFolderModalProps {
 export function CreateFolderModal({
   open,
   parentId,
+  defaultAccessMode,
   editFolder,
   onClose,
 }: CreateFolderModalProps) {
@@ -37,9 +39,9 @@ export function CreateFolderModal({
       setAccessMode(editFolder.accessMode);
     } else {
       setName("");
-      setAccessMode(parentId ? "inherit" : "private");
+      setAccessMode(defaultAccessMode ?? (parentId ? "inherit" : "private"));
     }
-  }, [open, editFolder, parentId]);
+  }, [open, editFolder, parentId, defaultAccessMode]);
 
   const busy = isCreating || isUpdating;
 
@@ -77,30 +79,30 @@ export function CreateFolderModal({
     >
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
         <div>
-          <label className="mb-1.5 block text-sm font-semibold text-[var(--ink)]">
-            Nama Folder
+          <label className="mb-1.5 block text-sm font-medium text-[var(--ink)]">
+            Nama folder
           </label>
           <input
             type="text"
             autoFocus
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Contoh: Liburan Keluarga"
-            className="h-12 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 text-base text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+            placeholder="Liburan keluarga"
+            className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink)] outline-none transition-colors focus:border-[var(--accent)]"
           />
         </div>
 
         {!editFolder && (
           <div>
-            <label className="mb-1.5 block text-sm font-semibold text-[var(--ink)]">
-              Siapa yang bisa membuka?
+            <label className="mb-1.5 block text-sm font-medium text-[var(--ink)]">
+              Akses folder
             </label>
             <div className="grid grid-cols-3 gap-2">
               {(
                 [
                   { value: "private", label: "Pribadi", icon: Lock },
-                  { value: "public_read", label: "Publik (Lihat)", icon: Globe },
-                  { value: "public_write", label: "Publik (Bebas)", icon: PencilLine },
+                  { value: "public_read", label: "Publik", icon: Globe },
+                  { value: "public_write", label: "Publik bebas", icon: PencilLine },
                 ] as const
               ).map((opt) => {
                 const Icon = opt.icon;
@@ -110,14 +112,14 @@ export function CreateFolderModal({
                     key={opt.value}
                     type="button"
                     onClick={() => setAccessMode(opt.value)}
-                    className={`flex flex-col items-center gap-1 rounded-2xl border p-2.5 text-center transition-colors ${
+                    className={`flex flex-col items-center gap-1.5 rounded-xl border p-3 text-center transition-colors ${
                       active
                         ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--ink)]"
+                        : "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--ink)] hover:bg-[var(--bg-subtle)]"
                     }`}
                   >
-                    <Icon className="h-4 w-4" />
-                    <span className="text-xs font-bold">{opt.label}</span>
+                    <Icon className="h-4 w-4" strokeWidth={1.6} />
+                    <span className="text-xs font-medium">{opt.label}</span>
                   </button>
                 );
               })}
@@ -126,10 +128,10 @@ export function CreateFolderModal({
               <button
                 type="button"
                 onClick={() => setAccessMode("inherit")}
-                className={`mt-2 w-full rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                className={`mt-2 h-9 w-full rounded-xl border px-3 text-xs font-medium transition-colors ${
                   accessMode === "inherit"
                     ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--ink-muted)]"
+                    : "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--ink-muted)] hover:text-[var(--ink)]"
                 }`}
               >
                 Ikuti aturan folder induk
@@ -142,16 +144,16 @@ export function CreateFolderModal({
           <button
             type="button"
             onClick={onClose}
-            className="h-11 rounded-xl bg-[var(--bg-subtle)] px-4 text-sm font-semibold text-[var(--ink)]"
+            className="h-10 rounded-xl bg-[var(--bg-subtle)] px-4 text-sm font-medium text-[var(--ink)] transition-colors hover:bg-[var(--border)]"
           >
             Batal
           </button>
           <button
             type="submit"
             disabled={busy}
-            className="h-11 rounded-xl bg-[var(--accent)] px-5 text-sm font-bold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            className="h-10 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
-            {busy ? "Menyimpan..." : editFolder ? "Simpan" : "Buat"}
+            {busy ? "Menyimpan" : editFolder ? "Simpan" : "Buat"}
           </button>
         </div>
       </form>

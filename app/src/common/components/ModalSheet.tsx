@@ -11,6 +11,8 @@ interface ModalSheetProps {
   maxWidthClass?: string;
 }
 
+const IOS_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+
 export function ModalSheet({
   open,
   title,
@@ -35,27 +37,27 @@ export function ModalSheet({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            transition={{ duration: 0.18, ease: IOS_EASE }}
             onClick={onClose}
-            className="fixed inset-0 bg-black/45 backdrop-blur-[2px]"
+            className="fixed inset-0 bg-black/45 backdrop-blur-xs"
           />
 
           <motion.div
-            initial={{ y: 40, opacity: 0, scale: 0.97 }}
+            initial={{ y: 20, opacity: 0, scale: 0.98 }}
             animate={{ y: 0, opacity: 1, scale: 1 }}
-            exit={{ y: 40, opacity: 0, scale: 0.97 }}
-            transition={{ type: "spring", stiffness: 420, damping: 32 }}
-            className={`relative z-10 w-full ${maxWidthClass} max-h-[88vh] overflow-y-auto rounded-t-3xl border border-[var(--border)] bg-[var(--bg-surface)] p-5 sm:rounded-3xl`}
-            style={{ boxShadow: "var(--shadow-dock)" }}
+            exit={{ y: 20, opacity: 0, scale: 0.98 }}
+            transition={{ duration: 0.22, ease: IOS_EASE }}
+            className={`glass-dock relative z-10 w-full ${maxWidthClass} max-h-[88vh] overflow-y-auto rounded-t-[20px] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:rounded-[20px] sm:pb-5`}
           >
             <div className="mb-4 flex items-center justify-between gap-3">
-              <h2 className="text-lg font-bold text-[var(--ink)]">{title}</h2>
+              <h2 className="truncate text-base font-semibold text-[var(--ink)]">{title}</h2>
               <button
                 type="button"
                 onClick={onClose}
                 aria-label="Tutup"
-                className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--bg-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)] active:scale-[0.96]"
               >
-                <X className="h-5 w-5" />
+                <X className="h-4 w-4" strokeWidth={1.75} />
               </button>
             </div>
             {children}

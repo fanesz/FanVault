@@ -237,3 +237,12 @@ export function buildMediaUrl(
   const qs = params.toString();
   return `${base}/v1/files/${fileId}/${tier}${qs ? `?${qs}` : ""}`;
 }
+
+export function buildTrashThumbUrl(fileId: string): string {
+  const base = useNetworkStore.getState().getActiveUrl();
+  const token = getAccessToken();
+  const params = new URLSearchParams();
+  if (token) params.set("token", token);
+  const qs = params.toString();
+  return `${base}/v1/admin/trash/files/${fileId}/thumb${qs ? `?${qs}` : ""}`;
+}

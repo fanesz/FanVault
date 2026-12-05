@@ -1,9 +1,9 @@
 use crate::auth::extractor::{AuthMediaUser, AuthUser};
 use crate::error::{ApiResponse, ApiResult, AppError};
 use crate::folders::access::{resolve_file_read_write, resolve_folder_access};
-use crate::folders::routes::FileDto;
+use crate::folders::routes::{FileDto, FILE_DTO_COLS};
 use crate::media::storage_paths::{
-    build_storage_rel, classify_media_kind, original_path, preview_path, remove_file_variants,
+    build_storage_rel, classify_media_kind, copy_file_variants, original_path, preview_path,
     thumb_path,
 };
 use crate::state::AppState;
@@ -34,6 +34,7 @@ const DEFAULT_CHUNK_SIZE: i64 = 16 * 1024 * 1024; // 16 MB
 #[derive(Debug, Deserialize)]
 pub struct InitUploadPayload {
     pub folder_id: Option<String>,
+    pub visibility: Option<String>,
     pub filename: String,
     pub mime_type: Option<String>,
     pub total_size: i64,
@@ -68,6 +69,19 @@ pub struct BulkDeleteResult {
 pub struct UpdateFilePayload {
     pub name: Option<String>,
     pub folder_id: Option<Option<String>>,
+    pub visibility: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkTransferFilesPayload {
+    pub file_ids: Vec<String>,
+    pub target_folder_id: Option<String>,
+    pub target_visibility: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkMoveResult {
+    pub moved_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +101,8 @@ pub fn files_router() -> Router<AppState> {
         .route("/{id}/download", get(download_original))
         .route("/bulk-download", post(bulk_download_zip))
         .route("/bulk-delete", post(bulk_delete_files))
+        .route("/bulk-move", post(bulk_move_files))
+        .route("/bulk-copy", post(bulk_copy_files))
 }
 
 pub fn uploads_router() -> Router<AppState> {
@@ -119,7 +135,17 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-async fn ensure_folder_write(
+pub(crate) fn validate_visibility(raw: Option<&str>) -> Result<String, AppError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("private") => Ok("private".to_string()),
+        Some("public") => Ok("public".to_string()),
+        _ => Err(AppError::BadRequest(
+            "Visibilitas harus 'private' atau 'public'".to_string(),
+        )),
+    }
+}
+
+pub(crate) async fn ensure_folder_write(
     state: &AppState,
     user: &AuthUser,
     folder_id: Option<&str>,
@@ -135,30 +161,35 @@ async fn ensure_folder_write(
     Ok(())
 }
 
-async fn finalize_file_record(
-    state: &AppState,
-    user_id: &str,
+struct FinalizeFileInput {
+    user_id: String,
     folder_id: Option<String>,
+    visibility: String,
     filename: String,
     mime_type: String,
     temp_path: PathBuf,
     size_bytes: i64,
     sha256_hex: String,
+}
+
+async fn finalize_file_record(
+    state: &AppState,
+    input: FinalizeFileInput,
 ) -> Result<FileDto, AppError> {
     let file_id = Uuid::now_v7().to_string();
-    let storage_rel = build_storage_rel(&file_id, &filename);
+    let storage_rel = build_storage_rel(&file_id, &input.filename);
     let final_path = original_path(&state.config, &storage_rel);
 
     if let Some(parent) = final_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    if let Err(_) = tokio::fs::rename(&temp_path, &final_path).await {
-        tokio::fs::copy(&temp_path, &final_path).await?;
-        let _ = tokio::fs::remove_file(&temp_path).await;
+    if tokio::fs::rename(&input.temp_path, &final_path).await.is_err() {
+        tokio::fs::copy(&input.temp_path, &final_path).await?;
+        let _ = tokio::fs::remove_file(&input.temp_path).await;
     }
 
-    let media_kind = classify_media_kind(&mime_type, &filename).to_string();
+    let media_kind = classify_media_kind(&input.mime_type, &input.filename).to_string();
     let thumb_status = if media_kind == "image" || media_kind == "video" {
         "pending".to_string()
     } else {
@@ -170,19 +201,20 @@ async fn finalize_file_record(
     sqlx::query(
         r#"
         INSERT INTO files (
-            id, folder_id, owner_id, name, mime_type, media_kind,
+            id, folder_id, owner_id, name, mime_type, media_kind, visibility,
             size_bytes, sha256, storage_rel, thumb_status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&file_id)
-    .bind(&folder_id)
-    .bind(user_id)
-    .bind(&filename)
-    .bind(&mime_type)
+    .bind(&input.folder_id)
+    .bind(&input.user_id)
+    .bind(&input.filename)
+    .bind(&input.mime_type)
     .bind(&media_kind)
-    .bind(size_bytes)
-    .bind(&sha256_hex)
+    .bind(&input.visibility)
+    .bind(input.size_bytes)
+    .bind(&input.sha256_hex)
     .bind(&storage_rel)
     .bind(&thumb_status)
     .bind(now)
@@ -194,9 +226,9 @@ async fn finalize_file_record(
         state.media_worker.enqueue(file_id.clone());
     }
 
-    let dto: FileDto = sqlx::query_as(
-        "SELECT id, folder_id, owner_id, name, mime_type, media_kind, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at FROM files WHERE id = ?",
-    )
+    let dto: FileDto = sqlx::query_as(&format!(
+        "SELECT {FILE_DTO_COLS} FROM files WHERE id = ?"
+    ))
     .bind(&file_id)
     .fetch_one(&state.db)
     .await?;
@@ -210,6 +242,7 @@ async fn direct_upload(
     mut multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<ApiResponse<Vec<FileDto>>>)> {
     let mut folder_id: Option<String> = None;
+    let mut visibility = "private".to_string();
     let mut uploaded: Vec<FileDto> = Vec::new();
     let mut folder_checked = false;
 
@@ -232,6 +265,14 @@ async fn direct_upload(
             };
             continue;
         }
+        if field_name == "visibility" {
+            let val = field
+                .text()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("visibility tidak valid: {e}")))?;
+            visibility = validate_visibility(Some(&val))?;
+            continue;
+        }
 
         if field_name != "file" && field_name != "files" {
             continue;
@@ -241,6 +282,12 @@ async fn direct_upload(
             ensure_folder_write(&state, &auth_user, folder_id.as_deref()).await?;
             folder_checked = true;
         }
+
+        let effective_visibility = if folder_id.is_some() {
+            "private".to_string()
+        } else {
+            visibility.clone()
+        };
 
         let raw_filename = field
             .file_name()
@@ -280,13 +327,16 @@ async fn direct_upload(
         let sha256_hex = hex::encode(hasher.finalize());
         let dto = finalize_file_record(
             &state,
-            &auth_user.id,
-            folder_id.clone(),
-            filename,
-            mime_type,
-            temp_path,
-            total_bytes,
-            sha256_hex,
+            FinalizeFileInput {
+                user_id: auth_user.id.clone(),
+                folder_id: folder_id.clone(),
+                visibility: effective_visibility,
+                filename,
+                mime_type,
+                temp_path,
+                size_bytes: total_bytes,
+                sha256_hex,
+            },
         )
         .await?;
         uploaded.push(dto);
@@ -310,6 +360,12 @@ async fn init_chunked_upload(
     if payload.total_size < 0 {
         return Err(AppError::BadRequest("Ukuran file tidak valid".to_string()));
     }
+
+    let visibility = if payload.folder_id.is_some() {
+        "private".to_string()
+    } else {
+        validate_visibility(payload.visibility.as_deref())?
+    };
 
     let filename = sanitize_filename(&payload.filename);
     let mime_type = payload
@@ -337,15 +393,16 @@ async fn init_chunked_upload(
     sqlx::query(
         r#"
         INSERT INTO upload_sessions (
-            id, user_id, folder_id, filename, mime_type,
+            id, user_id, folder_id, visibility, filename, mime_type,
             total_size, chunk_size, total_chunks, uploaded_chunks,
             temp_path, expires_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
         "#,
     )
     .bind(&upload_id)
     .bind(&auth_user.id)
     .bind(&payload.folder_id)
+    .bind(&visibility)
     .bind(&filename)
     .bind(&mime_type)
     .bind(payload.total_size)
@@ -369,12 +426,12 @@ struct UploadSessionRow {
     id: String,
     user_id: String,
     folder_id: Option<String>,
+    visibility: String,
     filename: String,
     mime_type: String,
     total_size: i64,
     chunk_size: i64,
     total_chunks: i64,
-    uploaded_chunks: String,
     temp_path: String,
 }
 
@@ -385,7 +442,7 @@ async fn upload_chunk(
     body: Bytes,
 ) -> ApiResult<Json<ApiResponse<ChunkAckResult>>> {
     let session: Option<UploadSessionRow> = sqlx::query_as(
-        "SELECT id, user_id, folder_id, filename, mime_type, total_size, chunk_size, total_chunks, uploaded_chunks, temp_path FROM upload_sessions WHERE id = ?",
+        "SELECT id, user_id, folder_id, visibility, filename, mime_type, total_size, chunk_size, total_chunks, temp_path FROM upload_sessions WHERE id = ?",
     )
     .bind(&upload_id)
     .fetch_optional(&state.db)
@@ -412,24 +469,25 @@ async fn upload_chunk(
     file.write_all(&body).await?;
     file.flush().await?;
 
-    let mut received: Vec<i64> =
-        serde_json::from_str(&session.uploaded_chunks).unwrap_or_default();
-    if !received.contains(&chunk_index) {
-        received.push(chunk_index);
-        received.sort_unstable();
-    }
+    // Atomic chunk insert avoids read-modify-write race across parallel chunk PUTs
+    sqlx::query(
+        "INSERT OR IGNORE INTO upload_session_chunks (upload_id, chunk_index) VALUES (?, ?)",
+    )
+    .bind(&session.id)
+    .bind(chunk_index)
+    .execute(&state.db)
+    .await?;
 
-    let encoded = serde_json::to_string(&received).unwrap_or_else(|_| "[]".to_string());
-    sqlx::query("UPDATE upload_sessions SET uploaded_chunks = ? WHERE id = ?")
-        .bind(&encoded)
-        .bind(&session.id)
-        .execute(&state.db)
-        .await?;
+    let (received_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM upload_session_chunks WHERE upload_id = ?")
+            .bind(&session.id)
+            .fetch_one(&state.db)
+            .await?;
 
     Ok(ApiResponse::ok(ChunkAckResult {
         upload_id,
         chunk_index,
-        received_count: received.len(),
+        received_count: received_count as usize,
     }))
 }
 
@@ -439,7 +497,7 @@ async fn complete_chunked_upload(
     Path(upload_id): Path<String>,
 ) -> ApiResult<Json<ApiResponse<FileDto>>> {
     let session: Option<UploadSessionRow> = sqlx::query_as(
-        "SELECT id, user_id, folder_id, filename, mime_type, total_size, chunk_size, total_chunks, uploaded_chunks, temp_path FROM upload_sessions WHERE id = ?",
+        "SELECT id, user_id, folder_id, visibility, filename, mime_type, total_size, chunk_size, total_chunks, temp_path FROM upload_sessions WHERE id = ?",
     )
     .bind(&upload_id)
     .fetch_optional(&state.db)
@@ -453,8 +511,13 @@ async fn complete_chunked_upload(
         return Err(AppError::Forbidden("Akses ditolak".to_string()));
     }
 
-    let received: Vec<i64> = serde_json::from_str(&session.uploaded_chunks).unwrap_or_default();
-    if received.len() < session.total_chunks as usize {
+    let (received_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM upload_session_chunks WHERE upload_id = ?")
+            .bind(&session.id)
+            .fetch_one(&state.db)
+            .await?;
+
+    if received_count < session.total_chunks {
         return Err(AppError::BadRequest(
             "Sebagian file belum selesai diunggah".to_string(),
         ));
@@ -473,13 +536,16 @@ async fn complete_chunked_upload(
 
     let dto = finalize_file_record(
         &state,
-        &session.user_id,
-        session.folder_id,
-        session.filename,
-        session.mime_type,
-        temp_path,
-        session.total_size,
-        sha256_hex,
+        FinalizeFileInput {
+            user_id: session.user_id,
+            folder_id: session.folder_id,
+            visibility: session.visibility,
+            filename: session.filename,
+            mime_type: session.mime_type,
+            temp_path,
+            size_bytes: session.total_size,
+            sha256_hex,
+        },
     )
     .await?;
 
@@ -498,6 +564,7 @@ struct FileAccessRow {
     owner_id: String,
     name: String,
     mime_type: String,
+    visibility: String,
     size_bytes: i64,
     sha256: String,
     storage_rel: String,
@@ -511,7 +578,7 @@ async fn load_authorized_file(
     require_write: bool,
 ) -> Result<FileAccessRow, AppError> {
     let row: Option<FileAccessRow> = sqlx::query_as(
-        "SELECT id, folder_id, owner_id, name, mime_type, size_bytes, sha256, storage_rel, thumb_status FROM files WHERE id = ?",
+        "SELECT id, folder_id, owner_id, name, mime_type, visibility, size_bytes, sha256, storage_rel, thumb_status FROM files WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(file_id)
     .fetch_optional(&state.db)
@@ -526,6 +593,7 @@ async fn load_authorized_file(
         user,
         row.folder_id.as_deref(),
         &row.owner_id,
+        &row.visibility,
     )
     .await?;
 
@@ -562,6 +630,7 @@ async fn serve_webp_variant(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "image/webp")
         .header(ETAG, etag)
+        .header("x-fanvault-variant", "ready")
         .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .map_err(|e| AppError::Internal(e.into()))
@@ -585,10 +654,21 @@ async fn serve_thumb(
         let orig = original_path(&state.config, &file.storage_rel);
         if orig.exists() && file.mime_type.starts_with("image/") {
             let bytes = tokio::fs::read(orig).await?;
+            let is_pending = file.thumb_status == "pending";
+            let etag = format!("\"to-{}-{}\"", file.id, &file.sha256[..8.min(file.sha256.len())]);
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, file.mime_type)
-                .header(CACHE_CONTROL, "private, max-age=60")
+                .header(ETAG, etag)
+                .header("x-fanvault-variant", if is_pending { "fallback" } else { "ready" })
+                .header(
+                    CACHE_CONTROL,
+                    if is_pending {
+                        "no-store"
+                    } else {
+                        "private, max-age=31536000, immutable"
+                    },
+                )
                 .body(Body::from(bytes))
                 .map_err(|e| AppError::Internal(e.into()));
         }
@@ -614,10 +694,21 @@ async fn serve_preview(
     let orig = original_path(&state.config, &file.storage_rel);
     if orig.exists() && file.mime_type.starts_with("image/") {
         let bytes = tokio::fs::read(orig).await?;
+        let is_pending = file.thumb_status == "pending";
+        let etag = format!("\"po-{}-{}\"", file.id, &file.sha256[..8.min(file.sha256.len())]);
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, file.mime_type)
-            .header(CACHE_CONTROL, "private, max-age=60")
+            .header(ETAG, etag)
+            .header("x-fanvault-variant", if is_pending { "fallback" } else { "ready" })
+            .header(
+                CACHE_CONTROL,
+                if is_pending {
+                    "no-store"
+                } else {
+                    "private, max-age=31536000, immutable"
+                },
+            )
             .body(Body::from(bytes))
             .map_err(|e| AppError::Internal(e.into()));
     }
@@ -829,18 +920,29 @@ async fn update_file(
         None => existing.folder_id,
     };
 
-    let now = Utc::now().timestamp_millis();
-    sqlx::query("UPDATE files SET name = ?, folder_id = ?, updated_at = ? WHERE id = ?")
-        .bind(&next_name)
-        .bind(&next_folder_id)
-        .bind(now)
-        .bind(&file_id)
-        .execute(&state.db)
-        .await?;
+    let next_visibility = if next_folder_id.is_some() {
+        "private".to_string()
+    } else if let Some(ref v) = payload.visibility {
+        validate_visibility(Some(v))?
+    } else {
+        existing.visibility
+    };
 
-    let dto: FileDto = sqlx::query_as(
-        "SELECT id, folder_id, owner_id, name, mime_type, media_kind, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at FROM files WHERE id = ?",
+    let now = Utc::now().timestamp_millis();
+    sqlx::query(
+        "UPDATE files SET name = ?, folder_id = ?, visibility = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
     )
+    .bind(&next_name)
+    .bind(&next_folder_id)
+    .bind(&next_visibility)
+    .bind(now)
+    .bind(&file_id)
+    .execute(&state.db)
+    .await?;
+
+    let dto: FileDto = sqlx::query_as(&format!(
+        "SELECT {FILE_DTO_COLS} FROM files WHERE id = ?"
+    ))
     .bind(&file_id)
     .fetch_one(&state.db)
     .await?;
@@ -854,15 +956,19 @@ async fn delete_file(
     Path(file_id): Path<String>,
 ) -> ApiResult<Json<ApiResponse<()>>> {
     let file = load_authorized_file(&state, &auth_user, &file_id, true).await?;
+    let now = Utc::now().timestamp_millis();
 
-    sqlx::query("DELETE FROM files WHERE id = ?")
-        .bind(&file.id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE files SET deleted_at = ?, deleted_by = ?, trashed_by_folder_id = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(&auth_user.id)
+    .bind(now)
+    .bind(&file.id)
+    .execute(&state.db)
+    .await?;
 
-    remove_file_variants(&state.config, &file.id, &file.storage_rel).await;
-
-    Ok(ApiResponse::ok_message((), "File dihapus"))
+    Ok(ApiResponse::ok_message((), "File dipindahkan ke kotak sampah"))
 }
 
 async fn bulk_delete_files(
@@ -874,20 +980,276 @@ async fn bulk_delete_files(
         return Err(AppError::BadRequest("Pilih minimal 1 file".to_string()));
     }
 
-    let mut targets = Vec::with_capacity(payload.file_ids.len());
+    let mut target_ids = Vec::with_capacity(payload.file_ids.len());
     for fid in &payload.file_ids {
         let file = load_authorized_file(&state, &auth_user, fid, true).await?;
-        targets.push((file.id, file.storage_rel));
+        target_ids.push(file.id);
     }
 
-    let deleted_count = targets.len();
-    for (fid, storage_rel) in targets {
-        sqlx::query("DELETE FROM files WHERE id = ?")
-            .bind(&fid)
-            .execute(&state.db)
-            .await?;
-        remove_file_variants(&state.config, &fid, &storage_rel).await;
+    let now = Utc::now().timestamp_millis();
+    let mut tx = state.db.begin().await?;
+    for fid in &target_ids {
+        sqlx::query(
+            "UPDATE files SET deleted_at = ?, deleted_by = ?, trashed_by_folder_id = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(now)
+        .bind(&auth_user.id)
+        .bind(now)
+        .bind(fid)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    Ok(ApiResponse::ok(BulkDeleteResult {
+        deleted_count: target_ids.len(),
+    }))
+}
+
+async fn bulk_move_files(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<BulkTransferFilesPayload>,
+) -> ApiResult<Json<ApiResponse<BulkMoveResult>>> {
+    if payload.file_ids.is_empty() {
+        return Err(AppError::BadRequest("Pilih minimal 1 file".to_string()));
     }
 
-    Ok(ApiResponse::ok(BulkDeleteResult { deleted_count }))
+    ensure_folder_write(&state, &auth_user, payload.target_folder_id.as_deref()).await?;
+    let target_visibility = if payload.target_folder_id.is_some() {
+        "private".to_string()
+    } else {
+        validate_visibility(payload.target_visibility.as_deref())?
+    };
+
+    let mut target_ids = Vec::with_capacity(payload.file_ids.len());
+    for fid in &payload.file_ids {
+        let file = load_authorized_file(&state, &auth_user, fid, true).await?;
+        target_ids.push(file.id);
+    }
+
+    let now = Utc::now().timestamp_millis();
+    let mut tx = state.db.begin().await?;
+    for fid in &target_ids {
+        sqlx::query(
+            "UPDATE files SET folder_id = ?, visibility = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(&payload.target_folder_id)
+        .bind(&target_visibility)
+        .bind(now)
+        .bind(fid)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    Ok(ApiResponse::ok(BulkMoveResult {
+        moved_count: target_ids.len(),
+    }))
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct FullFileRow {
+    pub id: String,
+    pub folder_id: Option<String>,
+    pub owner_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub media_kind: String,
+    pub visibility: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub storage_rel: String,
+    pub thumb_status: String,
+    pub thumbhash: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub taken_at: Option<i64>,
+}
+
+async fn unique_file_name_in_target(
+    db: &sqlx::SqlitePool,
+    target_folder_id: Option<&str>,
+    target_visibility: &str,
+    user_id: &str,
+    base_name: &str,
+) -> Result<String, AppError> {
+    let existing_names: Vec<(String,)> = if let Some(fid) = target_folder_id {
+        sqlx::query_as("SELECT name FROM files WHERE folder_id = ? AND deleted_at IS NULL")
+            .bind(fid)
+            .fetch_all(db)
+            .await?
+    } else if target_visibility == "public" {
+        sqlx::query_as(
+            "SELECT name FROM files WHERE folder_id IS NULL AND visibility = 'public' AND deleted_at IS NULL",
+        )
+        .fetch_all(db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT name FROM files WHERE folder_id IS NULL AND visibility = 'private' AND owner_id = ? AND deleted_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_all(db)
+        .await?
+    };
+
+    let lower_set: std::collections::HashSet<String> =
+        existing_names.into_iter().map(|(n,)| n.to_lowercase()).collect();
+
+    if !lower_set.contains(&base_name.to_lowercase()) {
+        return Ok(base_name.to_string());
+    }
+
+    let p = std::path::Path::new(base_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(base_name);
+    let ext = p.extension().and_then(|e| e.to_str());
+
+    for n in 1..1000 {
+        let suffix = if n == 1 {
+            "Salinan".to_string()
+        } else {
+            format!("Salinan {n}")
+        };
+        let candidate = match ext {
+            Some(e) => format!("{stem} ({suffix}).{e}"),
+            None => format!("{stem} ({suffix})"),
+        };
+        if !lower_set.contains(&candidate.to_lowercase()) {
+            return Ok(candidate);
+        }
+    }
+
+    Ok(format!("{}_{}", Uuid::now_v7(), base_name))
+}
+
+pub(crate) async fn copy_single_file_to_target(
+    state: &AppState,
+    user_id: &str,
+    src: &FullFileRow,
+    target_folder_id: Option<String>,
+    target_visibility: &str,
+) -> Result<FileDto, AppError> {
+    let new_id = Uuid::now_v7().to_string();
+    let new_name = unique_file_name_in_target(
+        &state.db,
+        target_folder_id.as_deref(),
+        target_visibility,
+        user_id,
+        &src.name,
+    )
+    .await?;
+    let new_storage_rel = build_storage_rel(&new_id, &new_name);
+
+    copy_file_variants(
+        &state.config,
+        &src.id,
+        &src.storage_rel,
+        &new_id,
+        &new_storage_rel,
+    )
+    .await?;
+
+    let now = Utc::now().timestamp_millis();
+    sqlx::query(
+        r#"
+        INSERT INTO files (
+            id, folder_id, owner_id, name, mime_type, media_kind, visibility,
+            size_bytes, sha256, storage_rel, thumb_status, thumbhash,
+            width, height, duration_ms, taken_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&new_id)
+    .bind(&target_folder_id)
+    .bind(user_id)
+    .bind(&new_name)
+    .bind(&src.mime_type)
+    .bind(&src.media_kind)
+    .bind(target_visibility)
+    .bind(src.size_bytes)
+    .bind(&src.sha256)
+    .bind(&new_storage_rel)
+    .bind(&src.thumb_status)
+    .bind(&src.thumbhash)
+    .bind(src.width)
+    .bind(src.height)
+    .bind(src.duration_ms)
+    .bind(src.taken_at)
+    .bind(now)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let dto: FileDto = sqlx::query_as(&format!(
+        "SELECT {FILE_DTO_COLS} FROM files WHERE id = ?"
+    ))
+    .bind(&new_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(dto)
+}
+
+async fn bulk_copy_files(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<BulkTransferFilesPayload>,
+) -> ApiResult<Json<ApiResponse<Vec<FileDto>>>> {
+    if payload.file_ids.is_empty() {
+        return Err(AppError::BadRequest("Pilih minimal 1 file".to_string()));
+    }
+
+    ensure_folder_write(&state, &auth_user, payload.target_folder_id.as_deref()).await?;
+    let target_visibility = if payload.target_folder_id.is_some() {
+        "private".to_string()
+    } else {
+        validate_visibility(payload.target_visibility.as_deref())?
+    };
+
+    let mut sources = Vec::with_capacity(payload.file_ids.len());
+    for fid in &payload.file_ids {
+        let row: Option<FullFileRow> = sqlx::query_as(
+            "SELECT id, folder_id, owner_id, name, mime_type, media_kind, visibility, size_bytes, sha256, storage_rel, thumb_status, thumbhash, width, height, duration_ms, taken_at FROM files WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(fid)
+        .fetch_optional(&state.db)
+        .await?;
+
+        let Some(row) = row else {
+            return Err(AppError::NotFound("File tidak ditemukan".to_string()));
+        };
+
+        let (can_read, _) = resolve_file_read_write(
+            &state.db,
+            &auth_user,
+            row.folder_id.as_deref(),
+            &row.owner_id,
+            &row.visibility,
+        )
+        .await?;
+
+        if !can_read {
+            return Err(AppError::Forbidden(
+                "Tidak ada izin menyalin file ini".to_string(),
+            ));
+        }
+        sources.push(row);
+    }
+
+    let mut copied = Vec::with_capacity(sources.len());
+    for src in &sources {
+        let dto = copy_single_file_to_target(
+            &state,
+            &auth_user.id,
+            src,
+            payload.target_folder_id.clone(),
+            &target_visibility,
+        )
+        .await?;
+        copied.push(dto);
+    }
+
+    Ok(ApiResponse::ok(copied))
 }

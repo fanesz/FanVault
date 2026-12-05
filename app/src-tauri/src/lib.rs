@@ -4,6 +4,7 @@ mod network;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_sharehub::init())
         .invoke_handler(tauri::generate_handler![
             network::discover_lan_server,
             network::download_files_native,

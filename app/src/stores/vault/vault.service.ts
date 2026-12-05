@@ -2,13 +2,18 @@ import type { APIResponse } from "@types";
 import { apiClient, ApiError } from "@stores/shared";
 import API from "@stores/shared/api";
 import type {
+  BulkTransferFilesInput,
+  BulkTransferFoldersInput,
   CreateFolderInput,
   FileItem,
   FolderItem,
   FolderPermissionsResponse,
+  FolderTreeNode,
   InitUploadResponse,
   InternalUserItem,
+  ItemVisibility,
   PutPermissionsInput,
+  StorageStats,
   UpdateFolderInput,
   VaultContentsResponse,
   VaultScope,
@@ -21,6 +26,26 @@ function unwrap<T>(res: APIResponse<T>, fallback: string): T {
     throw new ApiError(res.message || fallback, { errors: res.errors, response: res });
   }
   return res.data;
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const status = err instanceof ApiError ? err.status : undefined;
+      // Do not retry 4xx client errors (except 408/429)
+      if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        throw err;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350 * attempt * attempt));
+      }
+    }
+  }
+  throw lastError;
 }
 
 class VaultService {
@@ -37,6 +62,13 @@ class VaultService {
     return unwrap(
       await this.api.GET<VaultContentsResponse>("/v1/folders", { params }),
       "Gagal memuat isi folder"
+    );
+  }
+
+  async getFolderTree(): Promise<FolderTreeNode[]> {
+    return unwrap(
+      await this.api.GET<FolderTreeNode[]>("/v1/folders/tree"),
+      "Gagal memuat struktur folder"
     );
   }
 
@@ -57,6 +89,27 @@ class VaultService {
 
   async deleteFolder(folderId: string): Promise<void> {
     await this.api.DELETE<null>(`/v1/folders/${folderId}`);
+  }
+
+  async bulkDeleteFolders(folderIds: string[]): Promise<{ count: number }> {
+    return unwrap(
+      await this.api.POST<{ count: number }>("/v1/folders/bulk-delete", { folderIds }),
+      "Gagal menghapus folder"
+    );
+  }
+
+  async bulkMoveFolders(input: BulkTransferFoldersInput): Promise<{ count: number }> {
+    return unwrap(
+      await this.api.POST<{ count: number }>("/v1/folders/bulk-move", input),
+      "Gagal memindahkan folder"
+    );
+  }
+
+  async bulkCopyFolders(input: BulkTransferFoldersInput): Promise<{ count: number }> {
+    return unwrap(
+      await this.api.POST<{ count: number }>("/v1/folders/bulk-copy", input),
+      "Gagal menyalin folder"
+    );
   }
 
   async listInternalUsers(): Promise<InternalUserItem[]> {
@@ -94,10 +147,31 @@ class VaultService {
     );
   }
 
+  async bulkMoveFiles(input: BulkTransferFilesInput): Promise<{ movedCount: number }> {
+    return unwrap(
+      await this.api.POST<{ movedCount: number }>("/v1/files/bulk-move", input),
+      "Gagal memindahkan file"
+    );
+  }
+
+  async bulkCopyFiles(input: BulkTransferFilesInput): Promise<FileItem[]> {
+    return unwrap(
+      await this.api.POST<FileItem[]>("/v1/files/bulk-copy", input),
+      "Gagal menyalin file"
+    );
+  }
+
   async renameFile(fileId: string, name: string): Promise<FileItem> {
     return unwrap(
       await this.api.PATCH<FileItem>(`/v1/files/${fileId}`, { name }),
       "Gagal mengganti nama file"
+    );
+  }
+
+  async getStorageStats(): Promise<StorageStats> {
+    return unwrap(
+      await this.api.GET<StorageStats>("/v1/system/storage"),
+      "Gagal memuat statistik penyimpanan"
     );
   }
 
@@ -118,32 +192,37 @@ class VaultService {
   async uploadFileSmart(
     file: File,
     folderId: string | null,
+    visibility: ItemVisibility,
     onProgress: (percent: number) => void
   ): Promise<FileItem> {
     if (file.size < DIRECT_UPLOAD_THRESHOLD) {
-      const form = new FormData();
-      if (folderId) {
-        form.append("folder_id", folderId);
-      }
-      form.append("file", file);
+      return withRetry(async () => {
+        const form = new FormData();
+        if (folderId) {
+          form.append("folder_id", folderId);
+        }
+        form.append("visibility", folderId ? "private" : visibility);
+        form.append("file", file);
 
-      const response = await apiClient.post<APIResponse<FileItem[]>>("/v1/files/upload", form, {
-        onUploadProgress: (evt) => {
-          if (evt.total && evt.total > 0) {
-            onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
-          }
-        },
+        const response = await apiClient.post<APIResponse<FileItem[]>>("/v1/files/upload", form, {
+          onUploadProgress: (evt) => {
+            if (evt.total && evt.total > 0) {
+              onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+            }
+          },
+        });
+
+        const items = unwrap(response.data, "Gagal mengunggah file");
+        onProgress(100);
+        return items[0];
       });
-
-      const items = unwrap(response.data, "Gagal mengunggah file");
-      onProgress(100);
-      return items[0];
     }
 
     // Chunked upload for >= 16MB files (Cloudflare Tunnel safe + max LAN speed)
     const init = unwrap(
       await this.api.POST<InitUploadResponse>("/v1/uploads/init", {
         folderId,
+        visibility: folderId ? "private" : visibility,
         filename: file.name,
         mimeType: file.type || "application/octet-stream",
         totalSize: file.size,
@@ -172,14 +251,16 @@ class VaultService {
         const end = Math.min(file.size, start + chunkSize);
         const slice = file.slice(start, end);
 
-        await apiClient.put(`/v1/uploads/${init.uploadId}/chunks/${index}`, slice, {
-          headers: {
-            "Content-Type": "application/octet-stream",
-          },
-          onUploadProgress: (evt) => {
-            chunkProgress[index] = evt.loaded;
-            reportTotal();
-          },
+        await withRetry(async () => {
+          await apiClient.put(`/v1/uploads/${init.uploadId}/chunks/${index}`, slice, {
+            headers: {
+              "Content-Type": "application/octet-stream",
+            },
+            onUploadProgress: (evt) => {
+              chunkProgress[index] = evt.loaded;
+              reportTotal();
+            },
+          });
         });
         chunkProgress[index] = end - start;
         reportTotal();
@@ -188,9 +269,11 @@ class VaultService {
 
     await Promise.all(workers);
 
-    const completed = unwrap(
-      await this.api.POST<FileItem>(`/v1/uploads/${init.uploadId}/complete`, {}),
-      "Gagal menyelesaikan unggahan"
+    const completed = await withRetry(async () =>
+      unwrap(
+        await this.api.POST<FileItem>(`/v1/uploads/${init.uploadId}/complete`, {}),
+        "Gagal menyelesaikan unggahan"
+      )
     );
     onProgress(100);
     return completed;

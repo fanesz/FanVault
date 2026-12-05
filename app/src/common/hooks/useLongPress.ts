@@ -26,6 +26,12 @@ export function useLongPress({
     }
   }, []);
 
+  const cancel = useCallback(() => {
+    clearTimer();
+    startPosRef.current = null;
+    movedRef.current = true;
+  }, [clearTimer]);
+
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
       if (e.button !== 0 && e.pointerType === "mouse") return;
@@ -34,13 +40,16 @@ export function useLongPress({
       startPosRef.current = { x: e.clientX, y: e.clientY };
 
       clearTimer();
-      timerRef.current = window.setTimeout(() => {
-        longPressFiredRef.current = true;
-        if (typeof navigator !== "undefined" && "vibrate" in navigator) {
-          navigator.vibrate(15);
-        }
-        onLongPress(e);
-      }, delayMs);
+      // Only use long-press selection on touch/pen; mouse uses hover checkbox + HTML5 drag-and-drop
+      if (e.pointerType !== "mouse") {
+        timerRef.current = window.setTimeout(() => {
+          longPressFiredRef.current = true;
+          if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+            navigator.vibrate(15);
+          }
+          onLongPress(e);
+        }, delayMs);
+      }
     },
     [clearTimer, delayMs, onLongPress]
   );
@@ -61,6 +70,7 @@ export function useLongPress({
   const onPointerUp = useCallback(
     (e: React.PointerEvent) => {
       clearTimer();
+      if (!startPosRef.current) return;
       if (!longPressFiredRef.current && !movedRef.current) {
         onClick?.(e);
       }
@@ -75,9 +85,12 @@ export function useLongPress({
   }, [clearTimer]);
 
   return {
-    onPointerDown,
-    onPointerMove,
-    onPointerUp,
-    onPointerCancel,
+    cancel,
+    handlers: {
+      onPointerDown,
+      onPointerMove,
+      onPointerUp,
+      onPointerCancel,
+    },
   };
 }

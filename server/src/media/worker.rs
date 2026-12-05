@@ -184,13 +184,7 @@ pub fn process_media_blocking(
     let rgba_img = img.to_rgba8();
     let src_image = Image::from_vec_u8(orig_w, orig_h, rgba_img.into_raw(), PixelType::U8x4)?;
 
-    // Generate 1600px WebP preview
-    let (prev_w, prev_h) = fit_within(orig_w, orig_h, 1600);
-    let preview_buf = resize_rgba(&src_image, prev_w, prev_h)?;
-    let preview_webp = webp::Encoder::from_rgba(&preview_buf, prev_w, prev_h).encode(85.0);
-    write_atomic(preview_out, &preview_webp)?;
-
-    // Generate 400px WebP thumbnail
+    // Generate 400px WebP thumbnail first so the grid updates immediately
     let (thumb_w, thumb_h) = fit_within(orig_w, orig_h, 400);
     let thumb_buf = resize_rgba(&src_image, thumb_w, thumb_h)?;
     let thumb_webp = webp::Encoder::from_rgba(&thumb_buf, thumb_w, thumb_h).encode(78.0);
@@ -201,6 +195,12 @@ pub fn process_media_blocking(
     let th_buf = resize_rgba(&src_image, th_w, th_h)?;
     let th_bytes = thumbhash::rgba_to_thumb_hash(th_w as usize, th_h as usize, &th_buf);
     let thumbhash_b64 = BASE64.encode(th_bytes);
+
+    // Generate 1600px WebP preview after thumbnail is ready on disk
+    let (prev_w, prev_h) = fit_within(orig_w, orig_h, 1600);
+    let preview_buf = resize_rgba(&src_image, prev_w, prev_h)?;
+    let preview_webp = webp::Encoder::from_rgba(&preview_buf, prev_w, prev_h).encode(85.0);
+    write_atomic(preview_out, &preview_webp)?;
 
     Ok(Some(ProcessedMediaMeta {
         thumbhash: thumbhash_b64,

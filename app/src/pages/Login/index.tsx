@@ -1,6 +1,6 @@
 import type React from "react";
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { Eye, EyeOff, Loader2, Radar, Server } from "lucide-react";
 import { toast } from "sonner";
 import { ConnectionPill } from "@components/ConnectionPill";
@@ -8,9 +8,18 @@ import { ModalSheet } from "@components/ModalSheet";
 import { getApiErrorMessage, useAuth, useNetworkStore } from "@stores/index";
 import { motion } from "motion/react";
 
+const IOS_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+
 export default function LoginPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { isAuthenticated, login, isLoginLoading } = useAuth();
+
+  const rawRedirect = searchParams.get("redirect");
+  const redirectTarget =
+    rawRedirect && rawRedirect.startsWith("/") && !rawRedirect.startsWith("//")
+      ? rawRedirect
+      : "/";
 
   const localUrl = useNetworkStore((s) => s.localUrl);
   const remoteUrl = useNetworkStore((s) => s.remoteUrl);
@@ -30,9 +39,9 @@ export default function LoginPage() {
 
   useEffect(() => {
     if (isAuthenticated) {
-      navigate("/", { replace: true });
+      navigate(redirectTarget, { replace: true });
     }
-  }, [isAuthenticated, navigate]);
+  }, [isAuthenticated, navigate, redirectTarget]);
 
   useEffect(() => {
     setDraftLocal(localUrl);
@@ -52,7 +61,7 @@ export default function LoginPage() {
         password,
         deviceLabel: navigator.userAgent.slice(0, 60),
       });
-      navigate("/", { replace: true });
+      navigate(redirectTarget, { replace: true });
     } catch (err) {
       toast.error(getApiErrorMessage(err, "Username atau kata sandi salah"));
     }
@@ -83,18 +92,19 @@ export default function LoginPage() {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-canvas)] px-4 py-8 text-[var(--ink)]">
       <motion.div
-        initial={{ opacity: 0, y: 18, scale: 0.98 }}
+        initial={{ opacity: 0, y: 10, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ type: "spring", stiffness: 360, damping: 30 }}
-        className="w-full max-w-sm rounded-3xl border border-[var(--border)] bg-[var(--bg-surface)] p-6 sm:p-7"
-        style={{ boxShadow: "var(--shadow-soft)" }}
+        transition={{ duration: 0.28, ease: IOS_EASE }}
+        className="glass-surface w-full max-w-sm rounded-[20px] p-6"
       >
         <div className="mb-6 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <img src="/fanvault.svg" alt="FanVault" className="h-11 w-11 rounded-2xl" />
+            <img src="/fanvault.svg" alt="FanVault" className="h-11 w-11 rounded-xl" />
             <div>
-              <h1 className="text-xl font-bold tracking-tight">FanVault</h1>
-              <div className="mt-0.5">
+              <h1 className="text-lg font-semibold tracking-tight text-[var(--ink)]">
+                FanVault
+              </h1>
+              <div className="mt-1">
                 <ConnectionPill />
               </div>
             </div>
@@ -103,58 +113,65 @@ export default function LoginPage() {
           <button
             type="button"
             onClick={() => setServerModalOpen(true)}
-            title="Atur Alamat Server"
-            className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--ink-muted)] hover:text-[var(--ink)]"
+            title="Atur alamat server"
+            className="flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
           >
-            <Server className="h-4 w-4" />
+            <Server className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
           <div>
-            <label className="mb-1.5 block text-sm font-semibold">Username</label>
+            <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
+              Username
+            </label>
             <input
               type="text"
               autoComplete="username"
               autoCapitalize="none"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="Contoh: ayah"
-              className="h-12 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 text-base outline-none focus:border-[var(--accent)]"
+              placeholder="Username akun keluarga"
+              className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 text-sm text-[var(--ink)] outline-none transition-colors focus:border-[var(--accent)]"
             />
           </div>
 
           <div>
-            <label className="mb-1.5 block text-sm font-semibold">Kata Sandi</label>
+            <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
+              Kata sandi
+            </label>
             <div className="relative">
               <input
                 type={showPassword ? "text" : "password"}
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="h-12 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] pl-3.5 pr-11 text-base outline-none focus:border-[var(--accent)]"
+                placeholder="Masukkan kata sandi"
+                className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] pl-3.5 pr-11 text-sm text-[var(--ink)] outline-none transition-colors focus:border-[var(--accent)]"
               />
               <button
                 type="button"
                 onClick={() => setShowPassword((v) => !v)}
-                aria-label="Lihat sandi"
+                aria-label="Lihat kata sandi"
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink)]"
               >
-                {showPassword ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
+                {showPassword ? (
+                  <EyeOff className="h-4 w-4" strokeWidth={1.6} />
+                ) : (
+                  <Eye className="h-4 w-4" strokeWidth={1.6} />
+                )}
               </button>
             </div>
           </div>
 
-          <motion.button
+          <button
             type="submit"
-            whileTap={{ scale: 0.97 }}
             disabled={isLoginLoading}
-            className="mt-2 flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] text-base font-bold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+            className="mt-2 flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.98] disabled:opacity-60"
           >
-            {isLoginLoading && <Loader2 className="h-5 w-5 animate-spin" />}
-            <span>{isLoginLoading ? "Masuk..." : "Masuk"}</span>
-          </motion.button>
+            {isLoginLoading && <Loader2 className="h-4 w-4 animate-spin" />}
+            <span>{isLoginLoading ? "Masuk" : "Masuk"}</span>
+          </button>
         </form>
       </motion.div>
 
@@ -166,16 +183,18 @@ export default function LoginPage() {
         <form onSubmit={(e) => void handleSaveServer(e)} className="space-y-4">
           <div>
             <div className="mb-1.5 flex items-center justify-between">
-              <label className="text-sm font-semibold">Server Lokal (Wi-Fi Rumah)</label>
+              <label className="text-xs font-medium text-[var(--ink-secondary)]">
+                Server lokal (Wi-Fi rumah)
+              </label>
               {isTauri && (
                 <button
                   type="button"
                   disabled={scanning}
                   onClick={() => void handleDiscover()}
-                  className="inline-flex items-center gap-1 text-xs font-bold text-[var(--accent)]"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)]"
                 >
-                  <Radar className="h-3.5 w-3.5" />
-                  <span>{scanning ? "Mencari..." : "Cari Otomatis"}</span>
+                  <Radar className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>{scanning ? "Mencari" : "Cari otomatis"}</span>
                 </button>
               )}
             </div>
@@ -184,20 +203,20 @@ export default function LoginPage() {
               value={draftLocal}
               onChange={(e) => setDraftLocal(e.target.value)}
               placeholder="http://192.168.1.100:3000"
-              className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 text-sm outline-none focus:border-[var(--accent)]"
+              className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
             />
           </div>
 
           <div>
-            <label className="mb-1.5 block text-sm font-semibold">
-              Server Internet (Saat di Luar)
+            <label className="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
+              Server internet (saat di luar)
             </label>
             <input
               type="text"
               value={draftRemote}
               onChange={(e) => setDraftRemote(e.target.value)}
               placeholder="https://vault.domainkamu.com"
-              className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 text-sm outline-none focus:border-[var(--accent)]"
+              className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
             />
           </div>
 
@@ -205,13 +224,13 @@ export default function LoginPage() {
             <button
               type="button"
               onClick={() => setServerModalOpen(false)}
-              className="h-11 rounded-xl bg-[var(--bg-subtle)] px-4 text-sm font-semibold"
+              className="h-10 rounded-xl bg-[var(--bg-subtle)] px-4 text-sm font-medium text-[var(--ink)]"
             >
               Batal
             </button>
             <button
               type="submit"
-              className="h-11 rounded-xl bg-[var(--accent)] px-5 text-sm font-bold text-white"
+              className="h-10 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white hover:bg-[var(--accent-hover)]"
             >
               Simpan
             </button>

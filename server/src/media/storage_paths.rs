@@ -77,3 +77,38 @@ pub async fn remove_file_variants(config: &AppConfig, file_id: &str, storage_rel
         }
     }
 }
+
+pub async fn copy_file_variants(
+    config: &AppConfig,
+    src_file_id: &str,
+    src_storage_rel: &str,
+    dst_file_id: &str,
+    dst_storage_rel: &str,
+) -> std::io::Result<()> {
+    let src_orig = original_path(config, src_storage_rel);
+    let dst_orig = original_path(config, dst_storage_rel);
+    if let Some(parent) = dst_orig.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::copy(&src_orig, &dst_orig).await?;
+
+    let src_thumb = thumb_path(config, src_file_id);
+    if src_thumb.exists() {
+        let dst_thumb = thumb_path(config, dst_file_id);
+        if let Some(parent) = dst_thumb.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _ = tokio::fs::copy(&src_thumb, &dst_thumb).await;
+    }
+
+    let src_prev = preview_path(config, src_file_id);
+    if src_prev.exists() {
+        let dst_prev = preview_path(config, dst_file_id);
+        if let Some(parent) = dst_prev.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _ = tokio::fs::copy(&src_prev, &dst_prev).await;
+    }
+
+    Ok(())
+}

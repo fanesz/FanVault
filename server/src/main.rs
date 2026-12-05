@@ -33,6 +33,26 @@ async fn main() -> anyhow::Result<()> {
     seed_admin_if_needed(&db, &config, false).await?;
 
     let media_worker = spawn_media_worker(db.clone(), config.clone());
+
+    // Purge expired trash (> 30 days) on startup and every 6 hours
+    {
+        let db_trash = db.clone();
+        let cfg_trash = config.clone();
+        tokio::spawn(async move {
+            loop {
+                match fanvault_server::trash::purge_expired_trash(&db_trash, &cfg_trash).await {
+                    Ok(n) if n > 0 => {
+                        tracing::info!(purged = n, "Membersihkan item kotak sampah kedaluwarsa");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = ?err, "Gagal membersihkan kotak sampah kedaluwarsa");
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
     let _mdns = if config.enable_mdns {
         match start_mdns_advertiser(config.port, &config.server_id) {
             Ok(handle) => Some(handle),

@@ -1,38 +1,51 @@
 import type React from "react";
 import { useState } from "react";
-import { Check, FileText, Film, File } from "lucide-react";
+import { Check, File, FileText, Film } from "lucide-react";
 import { ThumbHashCanvas } from "@components/ThumbHashCanvas";
 import { useLongPress } from "@hooks/useLongPress";
-import { buildMediaUrl, type FileItem } from "@stores/index";
-import { formatBytes } from "@utils/format";
-import { motion } from "motion/react";
+import { useCachedMedia, type FileItem } from "@stores/index";
+import { formatBytes, formatShortDate } from "@utils/format";
 
 interface MediaTileProps {
   file: FileItem;
   selected: boolean;
   selectionMode: boolean;
+  isCut?: boolean;
+  isDragging?: boolean;
+  canDrag?: boolean;
+  viewMode?: "grid" | "list";
   onToggleSelect: (file: FileItem, shiftKey?: boolean) => void;
   onEnterSelectMode: (file: FileItem) => void;
   onOpen: (file: FileItem) => void;
+  onPointerDragStart?: (e: React.PointerEvent, file: FileItem) => void;
 }
 
 export function MediaTile({
   file,
   selected,
   selectionMode,
+  isCut = false,
+  isDragging = false,
+  canDrag = true,
+  viewMode = "grid",
   onToggleSelect,
   onEnterSelectMode,
   onOpen,
+  onPointerDragStart,
 }: MediaTileProps) {
-  const [thumbLoaded, setThumbLoaded] = useState(false);
-  const [thumbFailed, setThumbFailed] = useState(false);
-
   const isVisual = file.mediaKind === "image" || file.mediaKind === "video";
-  const showThumb = isVisual && !thumbFailed && file.thumbStatus !== "none";
-  const thumbUrl = showThumb ? buildMediaUrl(file.id, "thumb") : null;
+  const { url: thumbUrl, status: thumbLoadStatus, isSyncHit } = useCachedMedia(
+    isVisual ? file.id : null,
+    "thumb",
+    file.thumbStatus
+  );
+  const [decodedUrl, setDecodedUrl] = useState<string | null>(null);
+  const showVisualSlot = isVisual && (Boolean(thumbUrl) || file.thumbStatus === "pending");
+  const isLoaded = Boolean(thumbUrl && (isSyncHit || decodedUrl === thumbUrl));
 
-  const longPressHandlers = useLongPress({
-    delayMs: 400,
+  const { handlers: longPressHandlers } = useLongPress({
+    delayMs: 380,
+    moveThresholdPx: 6,
     onLongPress: () => {
       if (!selectionMode) {
         onEnterSelectMode(file);
@@ -41,7 +54,7 @@ export function MediaTile({
       }
     },
     onClick: (e) => {
-      if (selectionMode || e.shiftKey) {
+      if (selectionMode || e.shiftKey || e.ctrlKey || e.metaKey) {
         onToggleSelect(file, e.shiftKey);
       } else {
         onOpen(file);
@@ -49,84 +62,194 @@ export function MediaTile({
     },
   });
 
-  const handleCheckboxClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    onToggleSelect(file, e.shiftKey);
+  const handlePointerDown = (e: React.PointerEvent) => {
+    longPressHandlers.onPointerDown(e);
+    if (canDrag && e.pointerType === "mouse" && e.button === 0) {
+      onPointerDragStart?.(e, file);
+    }
   };
 
-  return (
-    <motion.div
-      layoutId={`media-card-${file.id}`}
-      {...longPressHandlers}
-      animate={{ scale: selected ? 0.94 : 1 }}
-      transition={{ type: "spring", stiffness: 460, damping: 32 }}
-      className={`media-tile group relative aspect-square cursor-pointer overflow-hidden rounded-2xl border bg-[var(--bg-surface)] transition-shadow ${
-        selected
-          ? "border-[var(--accent)] ring-3 ring-[var(--accent)]"
-          : "border-[var(--border)] hover:shadow-md"
-      }`}
-    >
-      {isVisual && thumbUrl ? (
-        <>
-          <ThumbHashCanvas
-            hash={file.thumbhash}
-            className="absolute inset-0 h-full w-full"
-          />
-          <img
-            src={thumbUrl}
-            alt={file.name}
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            onLoad={() => setThumbLoaded(true)}
-            onError={() => setThumbFailed(true)}
-            className={`relative h-full w-full object-cover transition-opacity duration-200 ${
-              thumbLoaded ? "opacity-100" : "opacity-0"
+  const stopBubble = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+  };
+
+  const handleCheckboxClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!selectionMode) {
+      onEnterSelectMode(file);
+    } else {
+      onToggleSelect(file, e.shiftKey);
+    }
+  };
+
+  if (viewMode === "list") {
+    return (
+      <div
+        draggable={false}
+        {...longPressHandlers}
+        onPointerDown={handlePointerDown}
+        className={`media-tile group flex select-none cursor-pointer items-center justify-between gap-3 rounded-2xl px-3 py-2.5 transition-colors ${
+          selected
+            ? "border border-[var(--accent)] bg-[var(--accent-soft)]"
+            : "glass-card hover:border-[var(--border-strong)]"
+        } ${isDragging ? "opacity-40 scale-[0.97]" : isCut ? "opacity-50" : ""}`}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <div className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)]">
+            {showVisualSlot ? (
+              <>
+                {!isLoaded && (
+                  <ThumbHashCanvas
+                    hash={file.thumbhash}
+                    className="absolute inset-0 h-full w-full"
+                  />
+                )}
+                {thumbUrl && (
+                  <img
+                    src={thumbUrl}
+                    alt={file.name}
+                    loading="lazy"
+                    decoding="async"
+                    draggable={false}
+                    onLoad={() => setDecodedUrl(thumbUrl)}
+                    className={`relative h-full w-full object-cover ${
+                      isSyncHit ? "opacity-100" : "transition-opacity duration-150"
+                    } ${isLoaded ? "opacity-100" : "opacity-0"}`}
+                  />
+                )}
+              </>
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-[var(--accent)]">
+                {file.mediaKind === "document" ? (
+                  <FileText className="h-5 w-5" strokeWidth={1.6} />
+                ) : (
+                  <File className="h-5 w-5" strokeWidth={1.6} />
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium text-[var(--ink)]">{file.name}</p>
+            <p className="mt-0.5 text-xs tabular-nums text-[var(--ink-muted)]">
+              {formatBytes(file.sizeBytes)} •{" "}
+              {formatShortDate(file.takenAt ?? file.createdAt)}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onPointerDown={stopBubble}
+          onPointerUp={stopBubble}
+          onClick={handleCheckboxClick}
+          aria-label={`Pilih ${file.name}`}
+          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-opacity ${
+            selectionMode || selected
+              ? "opacity-100"
+              : "opacity-0 group-hover:opacity-100"
+          }`}
+        >
+          <span
+            className={`flex h-6 w-6 items-center justify-center rounded-full border transition-colors ${
+              selected
+                ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-transparent"
             }`}
-          />
+          >
+            <Check className="h-3.5 w-3.5" strokeWidth={2.5} />
+          </span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      draggable={false}
+      {...longPressHandlers}
+      onPointerDown={handlePointerDown}
+      className={`media-tile group relative aspect-square select-none cursor-pointer overflow-hidden rounded-2xl border bg-[var(--bg-surface)] transition-[transform,border-color,opacity] duration-150 ${
+        selected
+          ? "scale-[0.95] border-[var(--accent)] ring-2 ring-[var(--accent)]"
+          : "border-[var(--glass-outer-border)] shadow-xs hover:border-[var(--border-strong)]"
+      } ${isDragging ? "opacity-40 scale-[0.97]" : isCut ? "opacity-50" : ""}`}
+    >
+      {showVisualSlot ? (
+        <>
+          {!isLoaded && (
+            <ThumbHashCanvas
+              hash={file.thumbhash}
+              className="absolute inset-0 h-full w-full"
+            />
+          )}
+          {thumbLoadStatus === "pending" && !thumbUrl && (
+            <div className="pointer-events-none absolute inset-0 animate-pulse bg-[var(--bg-subtle)]" />
+          )}
+          {thumbUrl && (
+            <img
+              src={thumbUrl}
+              alt={file.name}
+              loading="lazy"
+              decoding="async"
+              draggable={false}
+              onLoad={() => setDecodedUrl(thumbUrl)}
+              className={`relative h-full w-full object-cover ${
+                isSyncHit ? "opacity-100" : "transition-opacity duration-150"
+              } ${isLoaded ? "opacity-100" : "opacity-0"}`}
+            />
+          )}
+          <div className="pointer-events-none absolute inset-0 rounded-2xl ring-1 ring-inset ring-white/10" />
           {file.mediaKind === "video" && (
-            <div className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[11px] font-bold text-white backdrop-blur-xs">
-              <Film className="h-3 w-3" />
+            <div className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
+              <Film className="h-3 w-3" strokeWidth={1.6} />
               <span>Video</span>
             </div>
           )}
         </>
       ) : (
-        <div className="flex h-full w-full flex-col items-center justify-between bg-[var(--bg-elevated)] p-3 text-center">
+        <div className="glass-card flex h-full w-full flex-col items-center justify-between p-3 text-center">
           <div className="flex flex-1 items-center justify-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--bg-subtle)] text-[var(--accent)]">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
               {file.mediaKind === "document" ? (
-                <FileText className="h-6 w-6" />
+                <FileText className="h-6 w-6" strokeWidth={1.6} />
               ) : (
-                <File className="h-6 w-6" />
+                <File className="h-6 w-6" strokeWidth={1.6} />
               )}
             </div>
           </div>
           <div className="w-full">
-            <p className="truncate text-xs font-bold text-[var(--ink)]">{file.name}</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+            <p className="truncate text-xs font-medium text-[var(--ink)]">{file.name}</p>
+            <p className="mt-0.5 text-[11px] tabular-nums text-[var(--ink-muted)]">
               {formatBytes(file.sizeBytes)}
             </p>
           </div>
         </div>
       )}
 
-      {/* Selection check indicator (always visible in selectionMode, hover on desktop) */}
+      {/* Selection check indicator (stops pointerdown, pointerup, and click so it never opens lightbox) */}
       <button
         type="button"
-        onPointerDown={(e) => e.stopPropagation()}
+        onPointerDown={stopBubble}
+        onPointerUp={stopBubble}
         onClick={handleCheckboxClick}
         aria-label={`Pilih ${file.name}`}
-        className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border transition-all ${
-          selected
-            ? "scale-100 border-[var(--accent)] bg-[var(--accent)] text-white shadow-sm"
-            : selectionMode
-              ? "scale-100 border-white/90 bg-black/35 text-transparent backdrop-blur-xs"
-              : "scale-90 border-white/80 bg-black/30 text-transparent opacity-0 backdrop-blur-xs group-hover:scale-100 group-hover:opacity-100"
+        className={`absolute right-1.5 top-1.5 z-10 flex h-8 w-8 items-center justify-center rounded-full transition-opacity duration-150 ${
+          selected || selectionMode
+            ? "opacity-100"
+            : "opacity-0 group-hover:opacity-100"
         }`}
       >
-        <Check className="h-4 w-4 stroke-[3]" />
+        <span
+          className={`flex h-6 w-6 items-center justify-center rounded-full border transition-colors ${
+            selected
+              ? "border-[var(--accent)] bg-[var(--accent)] text-white shadow-xs"
+              : "border-white/90 bg-black/40 text-transparent backdrop-blur-md"
+          }`}
+        >
+          <Check className="h-3.5 w-3.5" strokeWidth={2.75} />
+        </span>
       </button>
-    </motion.div>
+    </div>
   );
 }

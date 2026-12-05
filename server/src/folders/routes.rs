@@ -1,15 +1,20 @@
 use crate::auth::extractor::AuthUser;
 use crate::error::{ApiResponse, ApiResult, AppError};
+use crate::files::routes::{
+    copy_single_file_to_target, ensure_folder_write, validate_visibility, FullFileRow,
+};
 use crate::folders::access::resolve_folder_access;
-use crate::media::storage_paths::remove_file_variants;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+pub(crate) const FILE_DTO_COLS: &str = "id, folder_id, owner_id, name, mime_type, media_kind, visibility, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at";
 
 #[derive(Debug, Deserialize)]
 pub struct ListFoldersQuery {
@@ -49,6 +54,7 @@ pub struct FileDto {
     pub name: String,
     pub mime_type: String,
     pub media_kind: String,
+    pub visibility: String,
     pub size_bytes: i64,
     pub thumb_status: String,
     pub thumbhash: Option<String>,
@@ -67,6 +73,34 @@ pub struct VaultContentsResponse {
     pub folders: Vec<FolderDto>,
     pub files: Vec<FileDto>,
     pub can_upload_here: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderTreeNode {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub owner_id: String,
+    pub name: String,
+    pub access_mode: String,
+    pub effective_mode: String,
+    pub can_write: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkFolderIdsPayload {
+    pub folder_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkTransferFoldersPayload {
+    pub folder_ids: Vec<String>,
+    pub target_parent_id: Option<String>,
+    pub target_visibility: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkFolderResult {
+    pub count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +161,10 @@ struct FolderRow {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_vault_contents).post(create_folder))
+        .route("/tree", get(get_folder_tree))
+        .route("/bulk-delete", post(bulk_delete_folders))
+        .route("/bulk-move", post(bulk_move_folders))
+        .route("/bulk-copy", post(bulk_copy_folders))
         .route("/{id}", axum::routing::patch(update_folder).delete(delete_folder))
         .route(
             "/{id}/permissions",
@@ -182,7 +220,7 @@ async fn build_breadcrumbs(
             break;
         }
         let row: Option<(String, Option<String>, String)> =
-            sqlx::query_as("SELECT id, parent_id, name FROM folders WHERE id = ?")
+            sqlx::query_as("SELECT id, parent_id, name FROM folders WHERE id = ? AND deleted_at IS NULL")
                 .bind(&id)
                 .fetch_optional(&state.db)
                 .await?;
@@ -210,8 +248,8 @@ SELECT
     f.name,
     f.access_mode,
     (
-        (SELECT COUNT(*) FROM folders cf WHERE cf.parent_id = f.id) +
-        (SELECT COUNT(*) FROM files fl WHERE fl.folder_id = f.id)
+        (SELECT COUNT(*) FROM folders cf WHERE cf.parent_id = f.id AND cf.deleted_at IS NULL) +
+        (SELECT COUNT(*) FROM files fl WHERE fl.folder_id = f.id AND fl.deleted_at IS NULL)
     ) AS item_count,
     (SELECT COUNT(*) FROM folder_permissions fp WHERE fp.folder_id = f.id) AS shared_count,
     f.created_at,
@@ -237,7 +275,7 @@ async fn list_vault_contents(
     if let Some(ref q) = search {
         let like_pattern = format!("%{q}%");
         let folder_rows: Vec<FolderRow> = sqlx::query_as(&format!(
-            "{FOLDER_SELECT_SQL} WHERE LOWER(f.name) LIKE ? ORDER BY f.name ASC LIMIT 100"
+            "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND LOWER(f.name) LIKE ? ORDER BY f.name ASC LIMIT 100"
         ))
         .bind(&like_pattern)
         .fetch_all(&state.db)
@@ -250,9 +288,9 @@ async fn list_vault_contents(
             }
         }
 
-        let file_rows: Vec<FileDto> = sqlx::query_as(
-            "SELECT id, folder_id, owner_id, name, mime_type, media_kind, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at FROM files WHERE LOWER(name) LIKE ? ORDER BY COALESCE(taken_at, created_at) DESC LIMIT 200",
-        )
+        let file_rows: Vec<FileDto> = sqlx::query_as(&format!(
+            "SELECT {FILE_DTO_COLS} FROM files WHERE deleted_at IS NULL AND LOWER(name) LIKE ? ORDER BY COALESCE(taken_at, created_at) DESC LIMIT 200"
+        ))
         .bind(&like_pattern)
         .fetch_all(&state.db)
         .await?;
@@ -264,6 +302,7 @@ async fn list_vault_contents(
                 &auth_user,
                 file.folder_id.as_deref(),
                 &file.owner_id,
+                &file.visibility,
             )
             .await?;
             if can_read {
@@ -283,7 +322,7 @@ async fn list_vault_contents(
     // Inside a specific folder
     if let Some(ref parent_id) = query.parent_id {
         let row: Option<FolderRow> = sqlx::query_as(&format!(
-            "{FOLDER_SELECT_SQL} WHERE f.id = ?"
+            "{FOLDER_SELECT_SQL} WHERE f.id = ? AND f.deleted_at IS NULL"
         ))
         .bind(parent_id)
         .fetch_optional(&state.db)
@@ -298,7 +337,7 @@ async fn list_vault_contents(
         };
 
         let child_rows: Vec<FolderRow> = sqlx::query_as(&format!(
-            "{FOLDER_SELECT_SQL} WHERE f.parent_id = ? ORDER BY f.name COLLATE NOCASE ASC"
+            "{FOLDER_SELECT_SQL} WHERE f.parent_id = ? AND f.deleted_at IS NULL ORDER BY f.name COLLATE NOCASE ASC"
         ))
         .bind(parent_id)
         .fetch_all(&state.db)
@@ -311,9 +350,9 @@ async fn list_vault_contents(
             }
         }
 
-        let files: Vec<FileDto> = sqlx::query_as(
-            "SELECT id, folder_id, owner_id, name, mime_type, media_kind, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at FROM files WHERE folder_id = ? ORDER BY COALESCE(taken_at, created_at) DESC",
-        )
+        let files: Vec<FileDto> = sqlx::query_as(&format!(
+            "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id = ? AND deleted_at IS NULL ORDER BY COALESCE(taken_at, created_at) DESC"
+        ))
         .bind(parent_id)
         .fetch_all(&state.db)
         .await?;
@@ -334,7 +373,7 @@ async fn list_vault_contents(
     let candidate_rows: Vec<FolderRow> = match scope {
         "shared" => {
             sqlx::query_as(&format!(
-                "{FOLDER_SELECT_SQL} WHERE f.owner_id != ? AND EXISTS (SELECT 1 FROM folder_permissions fp WHERE fp.folder_id = f.id AND fp.user_id = ?) ORDER BY f.updated_at DESC"
+                "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND f.owner_id != ? AND EXISTS (SELECT 1 FROM folder_permissions fp WHERE fp.folder_id = f.id AND fp.user_id = ?) ORDER BY f.updated_at DESC"
             ))
             .bind(&auth_user.id)
             .bind(&auth_user.id)
@@ -343,14 +382,14 @@ async fn list_vault_contents(
         }
         "public" => {
             sqlx::query_as(&format!(
-                "{FOLDER_SELECT_SQL} WHERE f.parent_id IS NULL AND f.access_mode IN ('public_read', 'public_write') ORDER BY f.name COLLATE NOCASE ASC"
+                "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND f.parent_id IS NULL AND f.access_mode IN ('public_read', 'public_write') ORDER BY f.name COLLATE NOCASE ASC"
             ))
             .fetch_all(&state.db)
             .await?
         }
         "private" => {
             sqlx::query_as(&format!(
-                "{FOLDER_SELECT_SQL} WHERE f.parent_id IS NULL AND f.owner_id = ? AND f.access_mode = 'private' ORDER BY f.name COLLATE NOCASE ASC"
+                "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND f.parent_id IS NULL AND f.owner_id = ? AND f.access_mode = 'private' ORDER BY f.name COLLATE NOCASE ASC"
             ))
             .bind(&auth_user.id)
             .fetch_all(&state.db)
@@ -359,7 +398,7 @@ async fn list_vault_contents(
         _ => {
             // Root folders + folders shared directly whose parent isn't accessible
             sqlx::query_as(&format!(
-                "{FOLDER_SELECT_SQL} WHERE f.parent_id IS NULL OR (f.owner_id != ? AND EXISTS (SELECT 1 FROM folder_permissions fp WHERE fp.folder_id = f.id AND fp.user_id = ?)) ORDER BY f.name COLLATE NOCASE ASC"
+                "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND (f.parent_id IS NULL OR (f.owner_id != ? AND EXISTS (SELECT 1 FROM folder_permissions fp WHERE fp.folder_id = f.id AND fp.user_id = ?))) ORDER BY f.name COLLATE NOCASE ASC"
             ))
             .bind(&auth_user.id)
             .bind(&auth_user.id)
@@ -386,16 +425,31 @@ async fn list_vault_contents(
         }
     }
 
-    // Root files (only personal root files when viewing "all" or "private")
-    let files: Vec<FileDto> = if scope == "all" || scope == "private" {
-        sqlx::query_as(
-            "SELECT id, folder_id, owner_id, name, mime_type, media_kind, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at FROM files WHERE folder_id IS NULL AND owner_id = ? ORDER BY COALESCE(taken_at, created_at) DESC",
-        )
-        .bind(&auth_user.id)
-        .fetch_all(&state.db)
-        .await?
-    } else {
-        Vec::new()
+    let files: Vec<FileDto> = match scope {
+        "public" => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id IS NULL AND deleted_at IS NULL AND visibility = 'public' ORDER BY COALESCE(taken_at, created_at) DESC"
+            ))
+            .fetch_all(&state.db)
+            .await?
+        }
+        "private" => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id IS NULL AND deleted_at IS NULL AND owner_id = ? AND visibility = 'private' ORDER BY COALESCE(taken_at, created_at) DESC"
+            ))
+            .bind(&auth_user.id)
+            .fetch_all(&state.db)
+            .await?
+        }
+        "shared" => Vec::new(),
+        _ => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id IS NULL AND deleted_at IS NULL AND (visibility = 'public' OR owner_id = ?) ORDER BY COALESCE(taken_at, created_at) DESC"
+            ))
+            .bind(&auth_user.id)
+            .fetch_all(&state.db)
+            .await?
+        }
     };
 
     Ok(ApiResponse::ok(VaultContentsResponse {
@@ -403,7 +457,7 @@ async fn list_vault_contents(
         breadcrumbs: Vec::new(),
         folders,
         files,
-        can_upload_here: true,
+        can_upload_here: scope != "shared",
     }))
 }
 
@@ -487,7 +541,7 @@ async fn update_folder(
     }
 
     let current: (String, String) =
-        sqlx::query_as("SELECT name, access_mode FROM folders WHERE id = ?")
+        sqlx::query_as("SELECT name, access_mode FROM folders WHERE id = ? AND deleted_at IS NULL")
             .bind(&folder_id)
             .fetch_one(&state.db)
             .await?;
@@ -509,18 +563,22 @@ async fn update_folder(
     };
 
     let now = Utc::now().timestamp_millis();
-    sqlx::query("UPDATE folders SET name = ?, access_mode = ?, updated_at = ? WHERE id = ?")
-        .bind(&next_name)
-        .bind(&next_mode)
-        .bind(now)
-        .bind(&folder_id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE folders SET name = ?, access_mode = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(&next_name)
+    .bind(&next_mode)
+    .bind(now)
+    .bind(&folder_id)
+    .execute(&state.db)
+    .await?;
 
-    let row: FolderRow = sqlx::query_as(&format!("{FOLDER_SELECT_SQL} WHERE f.id = ?"))
-        .bind(&folder_id)
-        .fetch_one(&state.db)
-        .await?;
+    let row: FolderRow = sqlx::query_as(&format!(
+        "{FOLDER_SELECT_SQL} WHERE f.id = ? AND f.deleted_at IS NULL"
+    ))
+    .bind(&folder_id)
+    .fetch_one(&state.db)
+    .await?;
 
     let dto = build_folder_dto(&state, &auth_user, row)
         .await?
@@ -529,26 +587,27 @@ async fn update_folder(
     Ok(ApiResponse::ok(dto))
 }
 
-async fn delete_folder(
-    State(state): State<AppState>,
-    auth_user: AuthUser,
-    Path(folder_id): Path<String>,
-) -> ApiResult<Json<ApiResponse<()>>> {
-    let folder_meta: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT parent_id, owner_id FROM folders WHERE id = ?")
-            .bind(&folder_id)
-            .fetch_optional(&state.db)
-            .await?;
+async fn soft_delete_single_folder(
+    state: &AppState,
+    auth_user: &AuthUser,
+    folder_id: &str,
+) -> Result<(), AppError> {
+    let folder_meta: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT parent_id, owner_id FROM folders WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(folder_id)
+    .fetch_optional(&state.db)
+    .await?;
 
     let Some((parent_id, _owner_id)) = folder_meta else {
         return Err(AppError::NotFound("Folder tidak ditemukan".to_string()));
     };
 
-    let acc = resolve_folder_access(&state.db, &auth_user, &folder_id).await?;
-    let mut allowed = acc.can_manage;
+    let acc = resolve_folder_access(&state.db, auth_user, folder_id).await?;
+    let mut allowed = acc.can_manage || acc.can_write;
     if !allowed {
         if let Some(ref pid) = parent_id {
-            let p_acc = resolve_folder_access(&state.db, &auth_user, pid).await?;
+            let p_acc = resolve_folder_access(&state.db, auth_user, pid).await?;
             if p_acc.can_write {
                 allowed = true;
             }
@@ -561,34 +620,409 @@ async fn delete_folder(
         ));
     }
 
-    // Collect all descendant file ids & storage paths before CASCADE delete
-    let descendant_files: Vec<(String, String)> = sqlx::query_as(
+    let descendant_folders: Vec<(String,)> = sqlx::query_as(
         r#"
         WITH RECURSIVE tree(id) AS (
             SELECT ?
             UNION ALL
-            SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id
+            SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at IS NULL
         )
-        SELECT fl.id, fl.storage_rel FROM files fl WHERE fl.folder_id IN (SELECT id FROM tree)
+        SELECT id FROM tree
         "#,
     )
-    .bind(&folder_id)
+    .bind(folder_id)
     .fetch_all(&state.db)
     .await?;
 
-    sqlx::query("DELETE FROM folders WHERE id = ?")
-        .bind(&folder_id)
-        .execute(&state.db)
+    let now = Utc::now().timestamp_millis();
+    let mut tx = state.db.begin().await?;
+
+    sqlx::query(
+        "UPDATE folders SET deleted_at = ?, deleted_by = ?, trashed_by_folder_id = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(&auth_user.id)
+    .bind(now)
+    .bind(folder_id)
+    .execute(&mut *tx)
+    .await?;
+
+    for (fid,) in &descendant_folders {
+        if fid != folder_id {
+            sqlx::query(
+                "UPDATE folders SET deleted_at = ?, deleted_by = ?, trashed_by_folder_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+            )
+            .bind(now)
+            .bind(&auth_user.id)
+            .bind(folder_id)
+            .bind(now)
+            .bind(fid)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "UPDATE files SET deleted_at = ?, deleted_by = ?, trashed_by_folder_id = ?, updated_at = ? WHERE folder_id = ? AND deleted_at IS NULL",
+        )
+        .bind(now)
+        .bind(&auth_user.id)
+        .bind(folder_id)
+        .bind(now)
+        .bind(fid)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn delete_folder(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(folder_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<()>>> {
+    soft_delete_single_folder(&state, &auth_user, &folder_id).await?;
+    Ok(ApiResponse::ok_message(
+        (),
+        "Folder dipindahkan ke kotak sampah",
+    ))
+}
+
+async fn bulk_delete_folders(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<BulkFolderIdsPayload>,
+) -> ApiResult<Json<ApiResponse<BulkFolderResult>>> {
+    if payload.folder_ids.is_empty() {
+        return Err(AppError::BadRequest("Pilih minimal 1 folder".to_string()));
+    }
+
+    let mut count = 0usize;
+    for fid in &payload.folder_ids {
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL")
+                .bind(fid)
+                .fetch_optional(&state.db)
+                .await?;
+        if exists.is_some() {
+            soft_delete_single_folder(&state, &auth_user, fid).await?;
+            count += 1;
+        }
+    }
+
+    Ok(ApiResponse::ok(BulkFolderResult { count }))
+}
+
+async fn get_folder_tree(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+) -> ApiResult<Json<ApiResponse<Vec<FolderTreeNode>>>> {
+    let rows: Vec<(String, Option<String>, String, String, String)> = sqlx::query_as(
+        "SELECT id, parent_id, owner_id, name, access_mode FROM folders WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE ASC",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut nodes = Vec::new();
+    for (id, parent_id, owner_id, name, access_mode) in rows {
+        if let Ok(acc) = resolve_folder_access(&state.db, &auth_user, &id).await {
+            if acc.can_read {
+                nodes.push(FolderTreeNode {
+                    id,
+                    parent_id,
+                    owner_id,
+                    name,
+                    access_mode,
+                    effective_mode: acc.effective_mode,
+                    can_write: acc.can_write,
+                });
+            }
+        }
+    }
+
+    Ok(ApiResponse::ok(nodes))
+}
+
+async fn collect_ancestor_ids(
+    db: &sqlx::SqlitePool,
+    start_id: Option<&str>,
+) -> Result<HashSet<String>, AppError> {
+    let mut ancestors = HashSet::new();
+    let mut cursor = start_id.map(ToOwned::to_owned);
+    let mut guard = 0usize;
+    while let Some(id) = cursor {
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+        if !ancestors.insert(id.clone()) {
+            break;
+        }
+        let parent: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT parent_id FROM folders WHERE id = ? AND deleted_at IS NULL")
+                .bind(&id)
+                .fetch_optional(db)
+                .await?;
+        cursor = parent.and_then(|(p,)| p);
+    }
+    Ok(ancestors)
+}
+
+async fn bulk_move_folders(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<BulkTransferFoldersPayload>,
+) -> ApiResult<Json<ApiResponse<BulkFolderResult>>> {
+    if payload.folder_ids.is_empty() {
+        return Err(AppError::BadRequest("Pilih minimal 1 folder".to_string()));
+    }
+
+    ensure_folder_write(&state, &auth_user, payload.target_parent_id.as_deref()).await?;
+    let target_visibility = if payload.target_parent_id.is_some() {
+        "private".to_string()
+    } else {
+        validate_visibility(payload.target_visibility.as_deref())?
+    };
+
+    let target_ancestors =
+        collect_ancestor_ids(&state.db, payload.target_parent_id.as_deref()).await?;
+
+    for fid in &payload.folder_ids {
+        let acc = resolve_folder_access(&state.db, &auth_user, fid).await?;
+        if !acc.can_manage && !acc.can_write {
+            return Err(AppError::Forbidden(
+                "Tidak ada izin memindahkan folder ini".to_string(),
+            ));
+        }
+        if target_ancestors.contains(fid) {
+            return Err(AppError::BadRequest(
+                "Tidak dapat memindahkan folder ke dalam dirinya sendiri".to_string(),
+            ));
+        }
+    }
+
+    let now = Utc::now().timestamp_millis();
+    let mut tx = state.db.begin().await?;
+    for fid in &payload.folder_ids {
+        if payload.target_parent_id.is_some() {
+            sqlx::query(
+                "UPDATE folders SET parent_id = ?, access_mode = 'inherit', updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+            )
+            .bind(&payload.target_parent_id)
+            .bind(now)
+            .bind(fid)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            let root_mode = if target_visibility == "public" {
+                "public_write"
+            } else {
+                "private"
+            };
+            sqlx::query(
+                "UPDATE folders SET parent_id = NULL, access_mode = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+            )
+            .bind(root_mode)
+            .bind(now)
+            .bind(fid)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+
+    Ok(ApiResponse::ok(BulkFolderResult {
+        count: payload.folder_ids.len(),
+    }))
+}
+
+async fn unique_folder_name_in_target(
+    db: &sqlx::SqlitePool,
+    target_parent_id: Option<&str>,
+    target_visibility: &str,
+    user_id: &str,
+    base_name: &str,
+) -> Result<String, AppError> {
+    let existing: Vec<(String,)> = if let Some(pid) = target_parent_id {
+        sqlx::query_as("SELECT name FROM folders WHERE parent_id = ? AND deleted_at IS NULL")
+            .bind(pid)
+            .fetch_all(db)
+            .await?
+    } else if target_visibility == "public" {
+        sqlx::query_as(
+            "SELECT name FROM folders WHERE parent_id IS NULL AND access_mode IN ('public_read', 'public_write') AND deleted_at IS NULL",
+        )
+        .fetch_all(db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT name FROM folders WHERE parent_id IS NULL AND owner_id = ? AND access_mode = 'private' AND deleted_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_all(db)
+        .await?
+    };
+
+    let lower: HashSet<String> = existing.into_iter().map(|(n,)| n.to_lowercase()).collect();
+    if !lower.contains(&base_name.to_lowercase()) {
+        return Ok(base_name.to_string());
+    }
+    for n in 1..1000 {
+        let candidate = if n == 1 {
+            format!("{base_name} (Salinan)")
+        } else {
+            format!("{base_name} (Salinan {n})")
+        };
+        if !lower.contains(&candidate.to_lowercase()) {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{base_name}_{}", Uuid::now_v7()))
+}
+
+#[derive(sqlx::FromRow)]
+struct SubtreeFolderSnap {
+    id: String,
+    parent_id: Option<String>,
+    name: String,
+}
+
+async fn bulk_copy_folders(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<BulkTransferFoldersPayload>,
+) -> ApiResult<Json<ApiResponse<BulkFolderResult>>> {
+    if payload.folder_ids.is_empty() {
+        return Err(AppError::BadRequest("Pilih minimal 1 folder".to_string()));
+    }
+
+    ensure_folder_write(&state, &auth_user, payload.target_parent_id.as_deref()).await?;
+    let target_visibility = if payload.target_parent_id.is_some() {
+        "private".to_string()
+    } else {
+        validate_visibility(payload.target_visibility.as_deref())?
+    };
+
+    // Snapshot subtrees up-front so copying into a sibling/child cannot loop
+    let mut snapshots: Vec<(Vec<SubtreeFolderSnap>, Vec<FullFileRow>)> =
+        Vec::with_capacity(payload.folder_ids.len());
+
+    for root_fid in &payload.folder_ids {
+        let acc = resolve_folder_access(&state.db, &auth_user, root_fid).await?;
+        if !acc.can_read {
+            return Err(AppError::Forbidden(
+                "Tidak ada izin menyalin folder ini".to_string(),
+            ));
+        }
+
+        let tree_folders: Vec<SubtreeFolderSnap> = sqlx::query_as(
+            r#"
+            WITH RECURSIVE tree(id, depth) AS (
+                SELECT id, 0 FROM folders WHERE id = ? AND deleted_at IS NULL
+                UNION ALL
+                SELECT f.id, t.depth + 1 FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at IS NULL
+            )
+            SELECT f.id, f.parent_id, f.name
+            FROM folders f
+            JOIN tree t ON t.id = f.id
+            ORDER BY t.depth ASC
+            "#,
+        )
+        .bind(root_fid)
+        .fetch_all(&state.db)
         .await?;
 
-    let config = state.config.clone();
-    tokio::spawn(async move {
-        for (file_id, storage_rel) in descendant_files {
-            remove_file_variants(&config, &file_id, &storage_rel).await;
+        if tree_folders.is_empty() {
+            return Err(AppError::NotFound("Folder tidak ditemukan".to_string()));
         }
-    });
 
-    Ok(ApiResponse::ok_message((), "Folder dihapus"))
+        let tree_files: Vec<FullFileRow> = sqlx::query_as(
+            r#"
+            WITH RECURSIVE tree(id) AS (
+                SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL
+                UNION ALL
+                SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at IS NULL
+            )
+            SELECT id, folder_id, owner_id, name, mime_type, media_kind, visibility, size_bytes, sha256, storage_rel, thumb_status, thumbhash, width, height, duration_ms, taken_at
+            FROM files
+            WHERE folder_id IN (SELECT id FROM tree) AND deleted_at IS NULL
+            "#,
+        )
+        .bind(root_fid)
+        .fetch_all(&state.db)
+        .await?;
+
+        snapshots.push((tree_folders, tree_files));
+    }
+
+    let now = Utc::now().timestamp_millis();
+    for (idx, (tree_folders, tree_files)) in snapshots.iter().enumerate() {
+        let root_fid = &payload.folder_ids[idx];
+        let mut id_map: HashMap<String, String> = HashMap::new();
+        for f in tree_folders {
+            id_map.insert(f.id.clone(), Uuid::now_v7().to_string());
+        }
+
+        for f in tree_folders {
+            let new_id = id_map.get(&f.id).unwrap();
+            let is_root_of_copy = &f.id == root_fid;
+            let new_parent_id = if is_root_of_copy {
+                payload.target_parent_id.clone()
+            } else {
+                f.parent_id.as_ref().and_then(|p| id_map.get(p).cloned())
+            };
+            let new_name = if is_root_of_copy {
+                unique_folder_name_in_target(
+                    &state.db,
+                    payload.target_parent_id.as_deref(),
+                    &target_visibility,
+                    &auth_user.id,
+                    &f.name,
+                )
+                .await?
+            } else {
+                f.name.clone()
+            };
+            let new_mode = if is_root_of_copy {
+                if payload.target_parent_id.is_some() {
+                    "inherit".to_string()
+                } else if target_visibility == "public" {
+                    "public_write".to_string()
+                } else {
+                    "private".to_string()
+                }
+            } else {
+                "inherit".to_string()
+            };
+
+            sqlx::query(
+                "INSERT INTO folders (id, parent_id, owner_id, name, access_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id)
+            .bind(&new_parent_id)
+            .bind(&auth_user.id)
+            .bind(&new_name)
+            .bind(&new_mode)
+            .bind(now)
+            .bind(now)
+            .execute(&state.db)
+            .await?;
+        }
+
+        for file in tree_files {
+            let new_folder_id = file
+                .folder_id
+                .as_ref()
+                .and_then(|fid| id_map.get(fid).cloned());
+            copy_single_file_to_target(&state, &auth_user.id, file, new_folder_id, "private")
+                .await?;
+        }
+    }
+
+    Ok(ApiResponse::ok(BulkFolderResult {
+        count: payload.folder_ids.len(),
+    }))
 }
 
 async fn get_folder_permissions(

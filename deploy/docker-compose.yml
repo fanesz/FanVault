@@ -1,13 +1,17 @@
 services:
   fanvault-server:
-    build: .
+    build:
+      context: ../server
+      dockerfile: Dockerfile
     container_name: fanvault-server
     restart: unless-stopped
     network_mode: host
     env_file:
-      - .env
+      - ../server/.env
     environment:
       - STORAGE_DIR=/data/storage
       - DATABASE_URL=sqlite:///data/storage/fanvault.db
+      - STATIC_WEB_DIR=/data/web
     volumes:
-      - ./storage:/data/storage
+      - ../server/storage:/data/storage
+      - ../app/dist:/data/web:ro

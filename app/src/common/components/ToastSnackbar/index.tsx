@@ -11,8 +11,11 @@ export default function ToastSnackbar() {
       richColors
       toastOptions={{
         style: {
-          borderRadius: "16px",
-          fontFamily: "Plus Jakarta Sans, sans-serif",
+          borderRadius: "14px",
+          fontFamily:
+            "-apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Inter\", \"Segoe UI\", sans-serif",
+          backdropFilter: "blur(20px) saturate(180%)",
+          WebkitBackdropFilter: "blur(20px) saturate(180%)",
         },
       }}
     />

@@ -366,3 +366,285 @@ fn simd_image_pipeline_generates_webp_and_thumbhash() {
     assert!(thumb_dim.0 <= 400 && thumb_dim.1 <= 400);
     assert!(prev_dim.0 <= 1600 && prev_dim.1 <= 1600);
 }
+
+#[tokio::test]
+async fn parallel_chunked_upload_and_public_visibility_workflow() {
+    let (_tmp, app) = setup_test_app().await;
+
+    // Login as admin and create two regular users
+    let (_, admin_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "secret-admin-password" })),
+    )
+    .await;
+    let admin_token = admin_login["data"]["access_token"].as_str().unwrap().to_string();
+
+    json_request(
+        &app,
+        Method::POST,
+        "/v1/admin/users",
+        Some(&admin_token),
+        Some(json!({ "username": "adik", "display_name": "Adik", "password": "adik1234" })),
+    )
+    .await;
+    json_request(
+        &app,
+        Method::POST,
+        "/v1/admin/users",
+        Some(&admin_token),
+        Some(json!({ "username": "kakak", "display_name": "Kakak", "password": "kakak1234" })),
+    )
+    .await;
+
+    let (_, adik_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "adik", "password": "adik1234" })),
+    )
+    .await;
+    let adik_token = adik_login["data"]["access_token"].as_str().unwrap().to_string();
+
+    let (_, kakak_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "kakak", "password": "kakak1234" })),
+    )
+    .await;
+    let kakak_token = kakak_login["data"]["access_token"].as_str().unwrap().to_string();
+
+    // 33 MB payload -> 3 chunks uploaded concurrently in parallel
+    let total_size = 33 * 1024 * 1024;
+    let (status, init_res) = json_request(
+        &app,
+        Method::POST,
+        "/v1/uploads/init",
+        Some(&adik_token),
+        Some(json!({
+            "filename": "video-keluarga.bin",
+            "mime_type": "application/octet-stream",
+            "visibility": "public",
+            "total_size": total_size
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload_id = init_res["data"]["upload_id"].as_str().unwrap().to_string();
+    let chunk_size = init_res["data"]["chunk_size"].as_u64().unwrap() as usize;
+    let total_chunks = init_res["data"]["total_chunks"].as_u64().unwrap() as usize;
+    assert_eq!(total_chunks, 3);
+
+    let send_chunk = |idx: usize, len: usize| {
+        let app_c = app.clone();
+        let tok = adik_token.clone();
+        let uid = upload_id.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/v1/uploads/{uid}/chunks/{idx}"))
+                .header("Authorization", format!("Bearer {tok}"))
+                .body(Body::from(vec![b'A'; len]))
+                .unwrap();
+            let resp = app_c.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+    };
+
+    let last_len = total_size - (chunk_size * 2);
+    tokio::join!(
+        send_chunk(0, chunk_size),
+        send_chunk(1, chunk_size),
+        send_chunk(2, last_len)
+    );
+
+    let (status, comp_res) = json_request(
+        &app,
+        Method::POST,
+        &format!("/v1/uploads/{upload_id}/complete"),
+        Some(&adik_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(comp_res["data"]["visibility"], json!("public"));
+    let file_id = comp_res["data"]["id"].as_str().unwrap().to_string();
+
+    // Appears in Kakak's public & all views, not in private
+    let (_, pub_view) = json_request(
+        &app,
+        Method::GET,
+        "/v1/folders?scope=public",
+        Some(&kakak_token),
+        None,
+    )
+    .await;
+    assert_eq!(pub_view["data"]["files"].as_array().unwrap().len(), 1);
+
+    let (_, priv_view) = json_request(
+        &app,
+        Method::GET,
+        "/v1/folders?scope=private",
+        Some(&kakak_token),
+        None,
+    )
+    .await;
+    assert_eq!(priv_view["data"]["files"].as_array().unwrap().len(), 0);
+
+    // Kakak can rename & copy public file
+    let (status, renamed) = json_request(
+        &app,
+        Method::PATCH,
+        &format!("/v1/files/{file_id}"),
+        Some(&kakak_token),
+        Some(json!({ "name": "liburan.bin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["data"]["name"], json!("liburan.bin"));
+
+    // Create folder, copy file into it, test cycle guard on folder move
+    let (_, f1) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&kakak_token),
+        Some(json!({ "name": "Folder A", "access_mode": "private" })),
+    )
+    .await;
+    let f1_id = f1["data"]["id"].as_str().unwrap().to_string();
+
+    let (_, f2) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&kakak_token),
+        Some(json!({ "name": "Sub B", "parent_id": f1_id, "access_mode": "inherit" })),
+    )
+    .await;
+    let f2_id = f2["data"]["id"].as_str().unwrap().to_string();
+
+    // Cycle move f1 -> f2 must fail with 400
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders/bulk-move",
+        Some(&kakak_token),
+        Some(json!({ "folder_ids": [f1_id], "target_parent_id": f2_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Copy public file into Folder A
+    let (status, copy_res) = json_request(
+        &app,
+        Method::POST,
+        "/v1/files/bulk-copy",
+        Some(&kakak_token),
+        Some(json!({ "file_ids": [file_id], "target_folder_id": f1_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(copy_res["data"].as_array().unwrap().len(), 1);
+
+    // Soft-delete file -> moves to trash
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        "/v1/files/bulk-delete",
+        Some(&kakak_token),
+        Some(json!({ "file_ids": [file_id] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Regular user forbidden from accessing admin trash
+    let (status, _) = json_request(
+        &app,
+        Method::GET,
+        "/v1/admin/trash",
+        Some(&kakak_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Admin sees item in trash, restores it, then deletes & purges permanently
+    let (status, trash_list) = json_request(
+        &app,
+        Method::GET,
+        "/v1/admin/trash",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(trash_list["data"]["files"].as_array().unwrap().len(), 1);
+
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        "/v1/admin/trash/restore",
+        Some(&admin_token),
+        Some(json!({ "file_ids": [file_id], "folder_ids": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, pub_after_restore) = json_request(
+        &app,
+        Method::GET,
+        "/v1/folders?scope=public",
+        Some(&kakak_token),
+        None,
+    )
+    .await;
+    assert_eq!(pub_after_restore["data"]["files"].as_array().unwrap().len(), 1);
+
+    // Storage stats works
+    let (status, stats) = json_request(
+        &app,
+        Method::GET,
+        "/v1/system/storage",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stats["data"]["total_files"].as_i64().unwrap() >= 2);
+
+    // Soft-delete again and purge permanently
+    json_request(
+        &app,
+        Method::DELETE,
+        &format!("/v1/files/{file_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        "/v1/admin/trash/purge",
+        Some(&admin_token),
+        Some(json!({ "file_ids": [file_id], "folder_ids": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, trash_after_purge) = json_request(
+        &app,
+        Method::GET,
+        "/v1/admin/trash",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(trash_after_purge["data"]["files"].as_array().unwrap().len(), 0);
+}

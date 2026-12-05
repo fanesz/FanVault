@@ -7,6 +7,7 @@ pub mod folders;
 pub mod mdns;
 pub mod media;
 pub mod state;
+pub mod trash;
 pub mod users;
 
 use crate::error::ApiResponse;
@@ -48,13 +49,19 @@ pub fn build_router(state: AppState) -> Router {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([
+            axum::http::HeaderName::from_static("x-fanvault-variant"),
+            axum::http::header::ETAG,
+        ]);
 
     let v1 = Router::new()
         .route("/health", get(health_check))
         .nest("/auth", auth::routes::router())
         .nest("/users", users::routes::user_router())
+        .nest("/admin/trash", trash::trash_router())
         .nest("/admin", users::routes::admin_router())
+        .route("/system/storage", get(trash::get_storage_stats))
         .nest("/folders", folders::routes::router())
         .nest("/files", files::routes::files_router())
         .nest("/uploads", files::routes::uploads_router());

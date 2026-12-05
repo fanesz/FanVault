@@ -25,8 +25,8 @@ const MODE_OPTIONS: Array<{
   icon: typeof Lock;
 }> = [
   { value: "private", label: "Pribadi", icon: Lock },
-  { value: "public_read", label: "Publik (Lihat)", icon: Globe },
-  { value: "public_write", label: "Publik (Bebas)", icon: PencilLine },
+  { value: "public_read", label: "Publik", icon: Globe },
+  { value: "public_write", label: "Publik bebas", icon: PencilLine },
 ];
 
 export function ShareFolderModal({ folder, onClose }: ShareFolderModalProps) {
@@ -100,31 +100,37 @@ export function ShareFolderModal({ folder, onClose }: ShareFolderModalProps) {
                 key={opt.value}
                 type="button"
                 onClick={() => setMode(opt.value)}
-                className={`flex flex-col items-center justify-center gap-1.5 rounded-2xl border p-3 text-center transition-all ${
+                className={`flex flex-col items-center justify-center gap-1.5 rounded-xl border p-3 text-center transition-colors ${
                   active
                     ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                     : "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--ink)] hover:bg-[var(--bg-subtle)]"
                 }`}
               >
-                <Icon className="h-5 w-5" />
-                <span className="text-xs font-bold leading-tight">{opt.label}</span>
+                <Icon className="h-[18px] w-[18px]" strokeWidth={1.6} />
+                <span className="text-xs font-medium leading-tight">{opt.label}</span>
               </button>
             );
           })}
         </div>
 
+        {mode !== "private" && (
+          <p className="rounded-xl bg-[var(--bg-elevated)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
+            Semua anggota keluarga dapat melihat, mengunggah, mengubah, dan menghapus isi folder publik ini.
+          </p>
+        )}
+
         {mode === "private" && (
           <div className="space-y-2">
-            <div className="text-xs font-semibold uppercase tracking-wide text-[var(--ink-muted)]">
-              Undang Anggota
+            <div className="text-xs font-medium text-[var(--ink-muted)]">
+              Undang anggota keluarga
             </div>
 
             {isLoading ? (
-              <div className="rounded-2xl bg-[var(--bg-elevated)] p-4 text-center text-sm text-[var(--ink-muted)]">
-                Memuat daftar...
+              <div className="rounded-xl bg-[var(--bg-elevated)] p-4 text-center text-sm text-[var(--ink-muted)]">
+                Memuat daftar
               </div>
             ) : otherUsers.length === 0 ? (
-              <div className="rounded-2xl bg-[var(--bg-elevated)] p-4 text-center text-sm text-[var(--ink-muted)]">
+              <div className="rounded-xl bg-[var(--bg-elevated)] p-4 text-center text-sm text-[var(--ink-muted)]">
                 Belum ada anggota lain
               </div>
             ) : (
@@ -134,10 +140,10 @@ export function ShareFolderModal({ folder, onClose }: ShareFolderModalProps) {
                   return (
                     <div
                       key={member.id}
-                      className="flex items-center justify-between gap-2 rounded-2xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2.5"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2.5"
                     >
                       <div className="min-w-0">
-                        <div className="truncate text-sm font-bold text-[var(--ink)]">
+                        <div className="truncate text-sm font-medium text-[var(--ink)]">
                           {member.displayName}
                         </div>
                         <div className="truncate text-xs text-[var(--ink-muted)]">
@@ -164,7 +170,7 @@ export function ShareFolderModal({ folder, onClose }: ShareFolderModalProps) {
                                   [member.id]: seg.id,
                                 }))
                               }
-                              className={`rounded-lg px-2.5 py-1 text-xs font-bold transition-colors ${
+                              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                                 selected
                                   ? "bg-[var(--bg-surface)] text-[var(--accent)] shadow-xs"
                                   : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
@@ -187,7 +193,7 @@ export function ShareFolderModal({ folder, onClose }: ShareFolderModalProps) {
           <button
             type="button"
             onClick={onClose}
-            className="h-11 rounded-xl bg-[var(--bg-subtle)] px-4 text-sm font-semibold text-[var(--ink)]"
+            className="h-10 rounded-xl bg-[var(--bg-subtle)] px-4 text-sm font-medium text-[var(--ink)] transition-colors hover:bg-[var(--border)]"
           >
             Batal
           </button>
@@ -195,9 +201,9 @@ export function ShareFolderModal({ folder, onClose }: ShareFolderModalProps) {
             type="button"
             disabled={isMutating}
             onClick={() => void handleSave()}
-            className="h-11 rounded-xl bg-[var(--accent)] px-5 text-sm font-bold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            className="h-10 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
-            {isMutating ? "Menyimpan..." : "Simpan"}
+            {isMutating ? "Menyimpan" : "Simpan"}
           </button>
         </div>
       </div>

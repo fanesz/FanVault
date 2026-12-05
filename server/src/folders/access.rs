@@ -38,7 +38,7 @@ pub async fn resolve_folder_access(
         }
 
         let node: Option<FolderNode> = sqlx::query_as(
-            "SELECT id, parent_id, owner_id, access_mode FROM folders WHERE id = ?",
+            "SELECT id, parent_id, owner_id, access_mode FROM folders WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(&id)
         .fetch_optional(pool)
@@ -109,11 +109,7 @@ pub async fn resolve_folder_access(
     };
 
     let (can_read, can_write) = match effective_mode.as_str() {
-        "public_write" => (true, true),
-        "public_read" => {
-            let explicit_write = perm.as_ref().is_some_and(|(p,)| p == "write");
-            (true, explicit_write)
-        }
+        "public_write" | "public_read" => (true, true),
         _ => match perm.as_ref().map(|(p,)| p.as_str()) {
             Some("write") => (true, true),
             Some("read") => (true, false),
@@ -135,6 +131,7 @@ pub async fn resolve_file_read_write(
     user: &AuthUser,
     folder_id: Option<&str>,
     file_owner_id: &str,
+    visibility: &str,
 ) -> Result<(bool, bool), AppError> {
     if user.is_admin() || file_owner_id == user.id {
         return Ok((true, true));
@@ -144,6 +141,12 @@ pub async fn resolve_file_read_write(
             let acc = resolve_folder_access(pool, user, fid).await?;
             Ok((acc.can_read, acc.can_write))
         }
-        None => Ok((false, false)),
+        None => {
+            if visibility == "public" {
+                Ok((true, true))
+            } else {
+                Ok((false, false))
+            }
+        }
     }
 }

@@ -1,6 +1,5 @@
 import { Globe, Loader2, WifiOff, Zap } from "lucide-react";
 import { useNetworkStore } from "@stores/index";
-import { motion } from "motion/react";
 
 interface ConnectionPillProps {
   onClick?: () => void;
@@ -19,36 +18,44 @@ export function ConnectionPill({ onClick }: ConnectionPillProps) {
   const config = {
     local: {
       label: "Lokal",
-      icon: <Zap className="h-3.5 w-3.5 fill-current" />,
+      dotClass: "bg-[var(--lan)]",
+      icon: <Zap className="h-3.5 w-3.5" strokeWidth={1.6} />,
       classes: "bg-[var(--lan-soft)] text-[var(--lan)] border-transparent",
     },
     remote: {
       label: "Internet",
-      icon: <Globe className="h-3.5 w-3.5" />,
-      classes: "bg-[var(--bg-subtle)] text-[var(--ink)] border-[var(--border)]",
+      dotClass: "bg-[var(--accent)]",
+      icon: <Globe className="h-3.5 w-3.5" strokeWidth={1.6} />,
+      classes: "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] border-[var(--border)]",
     },
     probing: {
-      label: "Cek...",
-      icon: <Loader2 className="h-3.5 w-3.5 animate-spin" />,
+      label: "Memeriksa",
+      dotClass: "bg-[var(--ink-muted)]",
+      icon: <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.6} />,
       classes: "bg-[var(--bg-subtle)] text-[var(--ink-muted)] border-[var(--border)]",
     },
     offline: {
       label: "Terputus",
-      icon: <WifiOff className="h-3.5 w-3.5" />,
+      dotClass: "bg-[var(--danger)]",
+      icon: <WifiOff className="h-3.5 w-3.5" strokeWidth={1.6} />,
       classes: "bg-[var(--danger-soft)] text-[var(--danger)] border-transparent",
     },
   }[mode];
 
   return (
-    <motion.button
+    <button
       type="button"
-      whileTap={{ scale: 0.94 }}
       onClick={handleClick}
-      title={latencyMs ? `Latensi ${latencyMs} ms • Ketuk untuk cek ulang` : "Ketuk untuk cek jaringan"}
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-colors ${config.classes}`}
+      title={
+        latencyMs
+          ? `Latensi ${latencyMs} ms, ketuk untuk cek ulang`
+          : "Ketuk untuk cek jaringan"
+      }
+      className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium tabular-nums transition-colors active:scale-[0.97] ${config.classes}`}
     >
+      <span className={`h-1.5 w-1.5 rounded-full ${config.dotClass}`} />
       {config.icon}
       <span>{config.label}</span>
-    </motion.button>
+    </button>
   );
 }

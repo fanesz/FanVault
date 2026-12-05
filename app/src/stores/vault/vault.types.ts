@@ -1,5 +1,6 @@
 export type VaultScope = "all" | "public" | "private" | "shared";
 export type FolderAccessMode = "inherit" | "private" | "public_read" | "public_write";
+export type ItemVisibility = "private" | "public";
 export type MediaKind = "image" | "video" | "document" | "other";
 export type ThumbStatus = "none" | "pending" | "ready" | "failed";
 
@@ -38,6 +39,7 @@ export interface FileItem {
   name: string;
   mimeType: string;
   mediaKind: MediaKind;
+  visibility: ItemVisibility;
   sizeBytes: number;
   thumbStatus: ThumbStatus;
   thumbhash: string | null;
@@ -55,6 +57,16 @@ export interface VaultContentsResponse {
   folders: FolderItem[];
   files: FileItem[];
   canUploadHere: boolean;
+}
+
+export interface FolderTreeNode {
+  id: string;
+  parentId: string | null;
+  ownerId: string;
+  name: string;
+  accessMode: FolderAccessMode;
+  effectiveMode: Exclude<FolderAccessMode, "inherit">;
+  canWrite: boolean;
 }
 
 export interface CreateFolderInput {
@@ -93,4 +105,32 @@ export interface InitUploadResponse {
   uploadId: string;
   chunkSize: number;
   totalChunks: number;
+}
+
+export interface BulkTransferFilesInput {
+  fileIds: string[];
+  targetFolderId: string | null;
+  targetVisibility?: ItemVisibility;
+}
+
+export interface BulkTransferFoldersInput {
+  folderIds: string[];
+  targetParentId: string | null;
+  targetVisibility?: ItemVisibility;
+}
+
+export interface StorageStats {
+  totalBytes: number;
+  totalFiles: number;
+  totalFolders: number;
+  imagesBytes: number;
+  imagesCount: number;
+  videosBytes: number;
+  videosCount: number;
+  documentsBytes: number;
+  documentsCount: number;
+  otherBytes: number;
+  otherCount: number;
+  trashBytes: number;
+  trashCount: number;
 }
