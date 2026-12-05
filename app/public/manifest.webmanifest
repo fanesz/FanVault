@@ -1,0 +1,15 @@
+{
+  "name": "FanVault",
+  "short_name": "FanVault",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F5F0",
+  "theme_color": "#C85A32",
+  "icons": [
+    {
+      "src": "/fanvault.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

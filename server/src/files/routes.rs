@@ -1,0 +1,893 @@
+use crate::auth::extractor::{AuthMediaUser, AuthUser};
+use crate::error::{ApiResponse, ApiResult, AppError};
+use crate::folders::access::{resolve_file_read_write, resolve_folder_access};
+use crate::folders::routes::FileDto;
+use crate::media::storage_paths::{
+    build_storage_rel, classify_media_kind, original_path, preview_path, remove_file_variants,
+    thumb_path,
+};
+use crate::state::AppState;
+use async_zip::tokio::write::ZipFileWriter;
+use async_zip::{Compression, ZipEntryBuilder};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ETAG, IF_NONE_MATCH, RANGE,
+};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post, put};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::PathBuf;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+const DEFAULT_CHUNK_SIZE: i64 = 16 * 1024 * 1024; // 16 MB
+
+#[derive(Debug, Deserialize)]
+pub struct InitUploadPayload {
+    pub folder_id: Option<String>,
+    pub filename: String,
+    pub mime_type: Option<String>,
+    pub total_size: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitUploadResult {
+    pub upload_id: String,
+    pub chunk_size: i64,
+    pub total_chunks: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChunkAckResult {
+    pub upload_id: String,
+    pub chunk_index: i64,
+    pub received_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkIdsPayload {
+    pub file_ids: Vec<String>,
+    pub archive_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkDeleteResult {
+    pub deleted_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateFilePayload {
+    pub name: Option<String>,
+    pub folder_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadQuery {
+    pub inline: Option<u8>,
+}
+
+pub fn files_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/upload",
+            post(direct_upload).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/{id}", patch(update_file).delete(delete_file))
+        .route("/{id}/thumb", get(serve_thumb))
+        .route("/{id}/preview", get(serve_preview))
+        .route("/{id}/download", get(download_original))
+        .route("/bulk-download", post(bulk_download_zip))
+        .route("/bulk-delete", post(bulk_delete_files))
+}
+
+pub fn uploads_router() -> Router<AppState> {
+    Router::new()
+        .route("/init", post(init_chunked_upload))
+        .route(
+            "/{id}/chunks/{index}",
+            put(upload_chunk).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route("/{id}/complete", post(complete_chunked_upload))
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn ensure_folder_write(
+    state: &AppState,
+    user: &AuthUser,
+    folder_id: Option<&str>,
+) -> Result<(), AppError> {
+    if let Some(fid) = folder_id {
+        let acc = resolve_folder_access(&state.db, user, fid).await?;
+        if !acc.can_write {
+            return Err(AppError::Forbidden(
+                "Tidak ada izin mengunggah ke folder ini".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn finalize_file_record(
+    state: &AppState,
+    user_id: &str,
+    folder_id: Option<String>,
+    filename: String,
+    mime_type: String,
+    temp_path: PathBuf,
+    size_bytes: i64,
+    sha256_hex: String,
+) -> Result<FileDto, AppError> {
+    let file_id = Uuid::now_v7().to_string();
+    let storage_rel = build_storage_rel(&file_id, &filename);
+    let final_path = original_path(&state.config, &storage_rel);
+
+    if let Some(parent) = final_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    if let Err(_) = tokio::fs::rename(&temp_path, &final_path).await {
+        tokio::fs::copy(&temp_path, &final_path).await?;
+        let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+
+    let media_kind = classify_media_kind(&mime_type, &filename).to_string();
+    let thumb_status = if media_kind == "image" || media_kind == "video" {
+        "pending".to_string()
+    } else {
+        "none".to_string()
+    };
+
+    let now = Utc::now().timestamp_millis();
+
+    sqlx::query(
+        r#"
+        INSERT INTO files (
+            id, folder_id, owner_id, name, mime_type, media_kind,
+            size_bytes, sha256, storage_rel, thumb_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&file_id)
+    .bind(&folder_id)
+    .bind(user_id)
+    .bind(&filename)
+    .bind(&mime_type)
+    .bind(&media_kind)
+    .bind(size_bytes)
+    .bind(&sha256_hex)
+    .bind(&storage_rel)
+    .bind(&thumb_status)
+    .bind(now)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    if thumb_status == "pending" {
+        state.media_worker.enqueue(file_id.clone());
+    }
+
+    let dto: FileDto = sqlx::query_as(
+        "SELECT id, folder_id, owner_id, name, mime_type, media_kind, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at FROM files WHERE id = ?",
+    )
+    .bind(&file_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(dto)
+}
+
+async fn direct_upload(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    mut multipart: Multipart,
+) -> ApiResult<(StatusCode, Json<ApiResponse<Vec<FileDto>>>)> {
+    let mut folder_id: Option<String> = None;
+    let mut uploaded: Vec<FileDto> = Vec::new();
+    let mut folder_checked = false;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Data unggahan tidak valid: {e}")))?
+    {
+        let field_name = field.name().unwrap_or_default().to_string();
+        if field_name == "folder_id" {
+            let val = field
+                .text()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("folder_id tidak valid: {e}")))?;
+            let trimmed = val.trim().to_string();
+            folder_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+            continue;
+        }
+
+        if field_name != "file" && field_name != "files" {
+            continue;
+        }
+
+        if !folder_checked {
+            ensure_folder_write(&state, &auth_user, folder_id.as_deref()).await?;
+            folder_checked = true;
+        }
+
+        let raw_filename = field
+            .file_name()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "file.bin".to_string());
+        let filename = sanitize_filename(&raw_filename);
+        let mime_type = field
+            .content_type()
+            .map(ToOwned::to_owned)
+            .filter(|m| !m.is_empty() && m != "application/octet-stream")
+            .unwrap_or_else(|| {
+                mime_guess::from_path(&filename)
+                    .first_or_octet_stream()
+                    .to_string()
+            });
+
+        let temp_path = state
+            .config
+            .temp_dir()
+            .join(format!("up_{}", Uuid::now_v7()));
+        let mut out_file = tokio::fs::File::create(&temp_path).await?;
+        let mut hasher = Sha256::new();
+        let mut total_bytes: i64 = 0;
+
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("Gagal membaca file: {e}")))?
+        {
+            out_file.write_all(&chunk).await?;
+            hasher.update(&chunk);
+            total_bytes += chunk.len() as i64;
+        }
+        out_file.flush().await?;
+        drop(out_file);
+
+        let sha256_hex = hex::encode(hasher.finalize());
+        let dto = finalize_file_record(
+            &state,
+            &auth_user.id,
+            folder_id.clone(),
+            filename,
+            mime_type,
+            temp_path,
+            total_bytes,
+            sha256_hex,
+        )
+        .await?;
+        uploaded.push(dto);
+    }
+
+    if uploaded.is_empty() {
+        return Err(AppError::BadRequest(
+            "Tidak ada file yang diunggah".to_string(),
+        ));
+    }
+
+    Ok(ApiResponse::created(uploaded))
+}
+
+async fn init_chunked_upload(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<InitUploadPayload>,
+) -> ApiResult<Json<ApiResponse<InitUploadResult>>> {
+    ensure_folder_write(&state, &auth_user, payload.folder_id.as_deref()).await?;
+    if payload.total_size < 0 {
+        return Err(AppError::BadRequest("Ukuran file tidak valid".to_string()));
+    }
+
+    let filename = sanitize_filename(&payload.filename);
+    let mime_type = payload
+        .mime_type
+        .filter(|m| !m.is_empty() && m != "application/octet-stream")
+        .unwrap_or_else(|| {
+            mime_guess::from_path(&filename)
+                .first_or_octet_stream()
+                .to_string()
+        });
+
+    let upload_id = Uuid::now_v7().to_string();
+    let chunk_size = DEFAULT_CHUNK_SIZE;
+    let total_chunks = ((payload.total_size + chunk_size - 1) / chunk_size).max(1);
+    let temp_path = state.config.temp_dir().join(format!("chunk_{upload_id}"));
+
+    let file = tokio::fs::File::create(&temp_path).await?;
+    if payload.total_size > 0 {
+        file.set_len(payload.total_size as u64).await?;
+    }
+
+    let now = Utc::now();
+    let expires_at = (now + Duration::hours(24)).timestamp_millis();
+
+    sqlx::query(
+        r#"
+        INSERT INTO upload_sessions (
+            id, user_id, folder_id, filename, mime_type,
+            total_size, chunk_size, total_chunks, uploaded_chunks,
+            temp_path, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
+        "#,
+    )
+    .bind(&upload_id)
+    .bind(&auth_user.id)
+    .bind(&payload.folder_id)
+    .bind(&filename)
+    .bind(&mime_type)
+    .bind(payload.total_size)
+    .bind(chunk_size)
+    .bind(total_chunks)
+    .bind(temp_path.to_string_lossy().to_string())
+    .bind(expires_at)
+    .bind(now.timestamp_millis())
+    .execute(&state.db)
+    .await?;
+
+    Ok(ApiResponse::ok(InitUploadResult {
+        upload_id,
+        chunk_size,
+        total_chunks,
+    }))
+}
+
+#[derive(sqlx::FromRow)]
+struct UploadSessionRow {
+    id: String,
+    user_id: String,
+    folder_id: Option<String>,
+    filename: String,
+    mime_type: String,
+    total_size: i64,
+    chunk_size: i64,
+    total_chunks: i64,
+    uploaded_chunks: String,
+    temp_path: String,
+}
+
+async fn upload_chunk(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path((upload_id, chunk_index)): Path<(String, i64)>,
+    body: Bytes,
+) -> ApiResult<Json<ApiResponse<ChunkAckResult>>> {
+    let session: Option<UploadSessionRow> = sqlx::query_as(
+        "SELECT id, user_id, folder_id, filename, mime_type, total_size, chunk_size, total_chunks, uploaded_chunks, temp_path FROM upload_sessions WHERE id = ?",
+    )
+    .bind(&upload_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(session) = session else {
+        return Err(AppError::NotFound("Sesi unggah tidak ditemukan".to_string()));
+    };
+
+    if session.user_id != auth_user.id && !auth_user.is_admin() {
+        return Err(AppError::Forbidden("Akses ditolak".to_string()));
+    }
+
+    if chunk_index < 0 || chunk_index >= session.total_chunks {
+        return Err(AppError::BadRequest("Indeks bagian tidak valid".to_string()));
+    }
+
+    let offset = (chunk_index as u64) * (session.chunk_size as u64);
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&session.temp_path)
+        .await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    file.write_all(&body).await?;
+    file.flush().await?;
+
+    let mut received: Vec<i64> =
+        serde_json::from_str(&session.uploaded_chunks).unwrap_or_default();
+    if !received.contains(&chunk_index) {
+        received.push(chunk_index);
+        received.sort_unstable();
+    }
+
+    let encoded = serde_json::to_string(&received).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query("UPDATE upload_sessions SET uploaded_chunks = ? WHERE id = ?")
+        .bind(&encoded)
+        .bind(&session.id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(ApiResponse::ok(ChunkAckResult {
+        upload_id,
+        chunk_index,
+        received_count: received.len(),
+    }))
+}
+
+async fn complete_chunked_upload(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(upload_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<FileDto>>> {
+    let session: Option<UploadSessionRow> = sqlx::query_as(
+        "SELECT id, user_id, folder_id, filename, mime_type, total_size, chunk_size, total_chunks, uploaded_chunks, temp_path FROM upload_sessions WHERE id = ?",
+    )
+    .bind(&upload_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(session) = session else {
+        return Err(AppError::NotFound("Sesi unggah tidak ditemukan".to_string()));
+    };
+
+    if session.user_id != auth_user.id && !auth_user.is_admin() {
+        return Err(AppError::Forbidden("Akses ditolak".to_string()));
+    }
+
+    let received: Vec<i64> = serde_json::from_str(&session.uploaded_chunks).unwrap_or_default();
+    if received.len() < session.total_chunks as usize {
+        return Err(AppError::BadRequest(
+            "Sebagian file belum selesai diunggah".to_string(),
+        ));
+    }
+
+    let temp_path = PathBuf::from(&session.temp_path);
+    let sha_path = temp_path.clone();
+    let sha256_hex = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let mut f = std::fs::File::open(&sha_path)?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut f, &mut hasher)?;
+        Ok(hex::encode(hasher.finalize()))
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))??;
+
+    let dto = finalize_file_record(
+        &state,
+        &session.user_id,
+        session.folder_id,
+        session.filename,
+        session.mime_type,
+        temp_path,
+        session.total_size,
+        sha256_hex,
+    )
+    .await?;
+
+    sqlx::query("DELETE FROM upload_sessions WHERE id = ?")
+        .bind(&session.id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(ApiResponse::ok(dto))
+}
+
+#[derive(sqlx::FromRow)]
+struct FileAccessRow {
+    id: String,
+    folder_id: Option<String>,
+    owner_id: String,
+    name: String,
+    mime_type: String,
+    size_bytes: i64,
+    sha256: String,
+    storage_rel: String,
+    thumb_status: String,
+}
+
+async fn load_authorized_file(
+    state: &AppState,
+    user: &AuthUser,
+    file_id: &str,
+    require_write: bool,
+) -> Result<FileAccessRow, AppError> {
+    let row: Option<FileAccessRow> = sqlx::query_as(
+        "SELECT id, folder_id, owner_id, name, mime_type, size_bytes, sha256, storage_rel, thumb_status FROM files WHERE id = ?",
+    )
+    .bind(file_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(AppError::NotFound("File tidak ditemukan".to_string()));
+    };
+
+    let (can_read, can_write) = resolve_file_read_write(
+        &state.db,
+        user,
+        row.folder_id.as_deref(),
+        &row.owner_id,
+    )
+    .await?;
+
+    if require_write && !can_write {
+        return Err(AppError::Forbidden(
+            "Tidak ada izin mengubah file ini".to_string(),
+        ));
+    }
+    if !can_read {
+        return Err(AppError::Forbidden(
+            "Tidak ada izin membuka file ini".to_string(),
+        ));
+    }
+
+    Ok(row)
+}
+
+async fn serve_webp_variant(
+    headers: HeaderMap,
+    path: PathBuf,
+    etag: String,
+) -> Result<Response, AppError> {
+    if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.trim() == etag {
+            return Ok(StatusCode::NOT_MODIFIED.into_response());
+        }
+    }
+
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| AppError::NotFound("Thumbnail belum siap".to_string()))?;
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "image/webp")
+        .header(ETAG, etag)
+        .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .body(Body::from(bytes))
+        .map_err(|e| AppError::Internal(e.into()))
+}
+
+async fn serve_thumb(
+    State(state): State<AppState>,
+    AuthMediaUser(user): AuthMediaUser,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> Result<Response, AppError> {
+    let file = load_authorized_file(&state, &user, &file_id, false).await?;
+    let t_path = thumb_path(&state.config, &file.id);
+    if t_path.exists() {
+        let etag = format!("\"t-{}-{}\"", file.id, &file.sha256[..8.min(file.sha256.len())]);
+        return serve_webp_variant(headers, t_path, etag).await;
+    }
+
+    // If thumbnail failed or isn't generated yet for a small image, stream original
+    if file.thumb_status != "pending" || file.size_bytes < 4 * 1024 * 1024 {
+        let orig = original_path(&state.config, &file.storage_rel);
+        if orig.exists() && file.mime_type.starts_with("image/") {
+            let bytes = tokio::fs::read(orig).await?;
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, file.mime_type)
+                .header(CACHE_CONTROL, "private, max-age=60")
+                .body(Body::from(bytes))
+                .map_err(|e| AppError::Internal(e.into()));
+        }
+    }
+
+    Err(AppError::NotFound("Thumbnail sedang diproses".to_string()))
+}
+
+async fn serve_preview(
+    State(state): State<AppState>,
+    AuthMediaUser(user): AuthMediaUser,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> Result<Response, AppError> {
+    let file = load_authorized_file(&state, &user, &file_id, false).await?;
+    let p_path = preview_path(&state.config, &file.id);
+    if p_path.exists() {
+        let etag = format!("\"p-{}-{}\"", file.id, &file.sha256[..8.min(file.sha256.len())]);
+        return serve_webp_variant(headers, p_path, etag).await;
+    }
+
+    // Fallback to original image if preview not ready
+    let orig = original_path(&state.config, &file.storage_rel);
+    if orig.exists() && file.mime_type.starts_with("image/") {
+        let bytes = tokio::fs::read(orig).await?;
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, file.mime_type)
+            .header(CACHE_CONTROL, "private, max-age=60")
+            .body(Body::from(bytes))
+            .map_err(|e| AppError::Internal(e.into()));
+    }
+
+    Err(AppError::NotFound("Preview tidak tersedia".to_string()))
+}
+
+fn parse_range_header(header_val: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header_val.strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.parse().ok()?;
+        if suffix == 0 || total == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = start_str.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_str.is_empty() {
+        total - 1
+    } else {
+        end_str.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn download_original(
+    State(state): State<AppState>,
+    AuthMediaUser(user): AuthMediaUser,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
+    Path(file_id): Path<String>,
+) -> Result<Response, AppError> {
+    let file = load_authorized_file(&state, &user, &file_id, false).await?;
+    let path = original_path(&state.config, &file.storage_rel);
+    let mut handle = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| AppError::NotFound("File fisik tidak ditemukan".to_string()))?;
+
+    let total_size = handle.metadata().await?.len();
+    let disposition_kind = if query.inline == Some(1) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let safe_name = file.name.replace('"', "");
+    let content_disp = format!("{disposition_kind}; filename=\"{safe_name}\"");
+
+    if let Some(range_hdr) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((start, end)) = parse_range_header(range_hdr, total_size) {
+            let length = end - start + 1;
+            handle.seek(SeekFrom::Start(start)).await?;
+            let limited = handle.take(length);
+            let stream = ReaderStream::with_capacity(limited, 64 * 1024);
+
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_TYPE, file.mime_type)
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CONTENT_LENGTH, length.to_string())
+                .header(
+                    CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total_size}"),
+                )
+                .header(CONTENT_DISPOSITION, content_disp)
+                .body(Body::from_stream(stream))
+                .map_err(|e| AppError::Internal(e.into()));
+        }
+    }
+
+    let stream = ReaderStream::with_capacity(handle, 128 * 1024);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, file.mime_type)
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_LENGTH, total_size.to_string())
+        .header(CONTENT_DISPOSITION, content_disp)
+        .body(Body::from_stream(stream))
+        .map_err(|e| AppError::Internal(e.into()))
+}
+
+async fn bulk_download_zip(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<BulkIdsPayload>,
+) -> Result<Response, AppError> {
+    if payload.file_ids.is_empty() {
+        return Err(AppError::BadRequest("Pilih minimal 1 file".to_string()));
+    }
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+
+    for fid in &payload.file_ids {
+        let file = load_authorized_file(&state, &auth_user, fid, false).await?;
+        let path = original_path(&state.config, &file.storage_rel);
+        if !path.exists() {
+            continue;
+        }
+
+        let count = name_counts.entry(file.name.clone()).or_insert(0);
+        let zip_name = if *count == 0 {
+            file.name.clone()
+        } else {
+            let p = std::path::Path::new(&file.name);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            match p.extension().and_then(|e| e.to_str()) {
+                Some(ext) => format!("{stem} ({count}).{ext}"),
+                None => format!("{stem} ({count})"),
+            }
+        };
+        *count += 1;
+        entries.push((zip_name, path));
+    }
+
+    if entries.is_empty() {
+        return Err(AppError::NotFound("Tidak ada file yang dapat diunduh".to_string()));
+    }
+
+    let (writer, reader) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(async move {
+        let mut zip = ZipFileWriter::with_tokio(writer);
+        for (entry_name, path) in entries {
+            let Ok(mut f) = tokio::fs::File::open(&path).await else {
+                continue;
+            };
+            let builder = ZipEntryBuilder::new(entry_name.into(), Compression::Stored);
+            let Ok(mut entry_writer) = zip.write_entry_stream(builder).await else {
+                break;
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut write_failed = false;
+            loop {
+                match f.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if futures_util::AsyncWriteExt::write_all(&mut entry_writer, &buf[..n])
+                            .await
+                            .is_err()
+                        {
+                            write_failed = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        write_failed = true;
+                        break;
+                    }
+                }
+            }
+            if write_failed || entry_writer.close().await.is_err() {
+                break;
+            }
+        }
+        let _ = zip.close().await;
+    });
+
+    let archive_name = payload
+        .archive_name
+        .map(|s| sanitize_filename(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "FanVault-Files".to_string());
+    let zip_filename = if archive_name.ends_with(".zip") {
+        archive_name
+    } else {
+        format!("{archive_name}.zip")
+    };
+
+    let stream = ReaderStream::with_capacity(reader, 64 * 1024);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/zip")
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{zip_filename}\""),
+        )
+        .body(Body::from_stream(stream))
+        .map_err(|e| AppError::Internal(e.into()))
+}
+
+async fn update_file(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(file_id): Path<String>,
+    Json(payload): Json<UpdateFilePayload>,
+) -> ApiResult<Json<ApiResponse<FileDto>>> {
+    let existing = load_authorized_file(&state, &auth_user, &file_id, true).await?;
+
+    let next_name = match payload.name {
+        Some(n) => sanitize_filename(&n),
+        None => existing.name,
+    };
+
+    let next_folder_id = match payload.folder_id {
+        Some(target_folder) => {
+            ensure_folder_write(&state, &auth_user, target_folder.as_deref()).await?;
+            target_folder
+        }
+        None => existing.folder_id,
+    };
+
+    let now = Utc::now().timestamp_millis();
+    sqlx::query("UPDATE files SET name = ?, folder_id = ?, updated_at = ? WHERE id = ?")
+        .bind(&next_name)
+        .bind(&next_folder_id)
+        .bind(now)
+        .bind(&file_id)
+        .execute(&state.db)
+        .await?;
+
+    let dto: FileDto = sqlx::query_as(
+        "SELECT id, folder_id, owner_id, name, mime_type, media_kind, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at FROM files WHERE id = ?",
+    )
+    .bind(&file_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(ApiResponse::ok(dto))
+}
+
+async fn delete_file(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(file_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<()>>> {
+    let file = load_authorized_file(&state, &auth_user, &file_id, true).await?;
+
+    sqlx::query("DELETE FROM files WHERE id = ?")
+        .bind(&file.id)
+        .execute(&state.db)
+        .await?;
+
+    remove_file_variants(&state.config, &file.id, &file.storage_rel).await;
+
+    Ok(ApiResponse::ok_message((), "File dihapus"))
+}
+
+async fn bulk_delete_files(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(payload): Json<BulkIdsPayload>,
+) -> ApiResult<Json<ApiResponse<BulkDeleteResult>>> {
+    if payload.file_ids.is_empty() {
+        return Err(AppError::BadRequest("Pilih minimal 1 file".to_string()));
+    }
+
+    let mut targets = Vec::with_capacity(payload.file_ids.len());
+    for fid in &payload.file_ids {
+        let file = load_authorized_file(&state, &auth_user, fid, true).await?;
+        targets.push((file.id, file.storage_rel));
+    }
+
+    let deleted_count = targets.len();
+    for (fid, storage_rel) in targets {
+        sqlx::query("DELETE FROM files WHERE id = ?")
+            .bind(&fid)
+            .execute(&state.db)
+            .await?;
+        remove_file_variants(&state.config, &fid, &storage_rel).await;
+    }
+
+    Ok(ApiResponse::ok(BulkDeleteResult { deleted_count }))
+}

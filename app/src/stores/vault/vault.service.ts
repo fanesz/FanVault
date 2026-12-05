@@ -1,0 +1,200 @@
+import type { APIResponse } from "@types";
+import { apiClient, ApiError } from "@stores/shared";
+import API from "@stores/shared/api";
+import type {
+  CreateFolderInput,
+  FileItem,
+  FolderItem,
+  FolderPermissionsResponse,
+  InitUploadResponse,
+  InternalUserItem,
+  PutPermissionsInput,
+  UpdateFolderInput,
+  VaultContentsResponse,
+  VaultScope,
+} from "./vault.types";
+
+const DIRECT_UPLOAD_THRESHOLD = 16 * 1024 * 1024; // 16 MB
+
+function unwrap<T>(res: APIResponse<T>, fallback: string): T {
+  if (res.data === null || res.data === undefined) {
+    throw new ApiError(res.message || fallback, { errors: res.errors, response: res });
+  }
+  return res.data;
+}
+
+class VaultService {
+  private api = new API();
+
+  async listContents(
+    scope: VaultScope,
+    folderId: string | null,
+    q: string
+  ): Promise<VaultContentsResponse> {
+    const params: Record<string, string> = { scope };
+    if (folderId) params.parent_id = folderId;
+    if (q.trim()) params.q = q.trim();
+    return unwrap(
+      await this.api.GET<VaultContentsResponse>("/v1/folders", { params }),
+      "Gagal memuat isi folder"
+    );
+  }
+
+  async createFolder(input: CreateFolderInput): Promise<FolderItem> {
+    return unwrap(
+      await this.api.POST<FolderItem>("/v1/folders", input),
+      "Gagal membuat folder"
+    );
+  }
+
+  async updateFolder(input: UpdateFolderInput): Promise<FolderItem> {
+    const { id, ...body } = input;
+    return unwrap(
+      await this.api.PATCH<FolderItem>(`/v1/folders/${id}`, body),
+      "Gagal memperbarui folder"
+    );
+  }
+
+  async deleteFolder(folderId: string): Promise<void> {
+    await this.api.DELETE<null>(`/v1/folders/${folderId}`);
+  }
+
+  async listInternalUsers(): Promise<InternalUserItem[]> {
+    return unwrap(
+      await this.api.GET<InternalUserItem[]>("/v1/users"),
+      "Gagal memuat daftar pengguna"
+    );
+  }
+
+  async getFolderPermissions(folderId: string): Promise<FolderPermissionsResponse> {
+    return unwrap(
+      await this.api.GET<FolderPermissionsResponse>(`/v1/folders/${folderId}/permissions`),
+      "Gagal memuat hak akses folder"
+    );
+  }
+
+  async putFolderPermissions(input: PutPermissionsInput): Promise<FolderPermissionsResponse> {
+    return unwrap(
+      await this.api.PUT<FolderPermissionsResponse>(`/v1/folders/${input.folderId}/permissions`, {
+        accessMode: input.accessMode,
+        permissions: input.permissions,
+      }),
+      "Gagal menyimpan hak akses"
+    );
+  }
+
+  async deleteFile(fileId: string): Promise<void> {
+    await this.api.DELETE<null>(`/v1/files/${fileId}`);
+  }
+
+  async bulkDeleteFiles(fileIds: string[]): Promise<{ deletedCount: number }> {
+    return unwrap(
+      await this.api.POST<{ deletedCount: number }>("/v1/files/bulk-delete", { fileIds }),
+      "Gagal menghapus file"
+    );
+  }
+
+  async renameFile(fileId: string, name: string): Promise<FileItem> {
+    return unwrap(
+      await this.api.PATCH<FileItem>(`/v1/files/${fileId}`, { name }),
+      "Gagal mengganti nama file"
+    );
+  }
+
+  async downloadBulkZipBlob(fileIds: string[], archiveName?: string): Promise<Blob> {
+    const response = await apiClient.post<Blob>(
+      "/v1/files/bulk-download",
+      {
+        file_ids: fileIds,
+        archive_name: archiveName,
+      },
+      {
+        responseType: "blob",
+      }
+    );
+    return response.data;
+  }
+
+  async uploadFileSmart(
+    file: File,
+    folderId: string | null,
+    onProgress: (percent: number) => void
+  ): Promise<FileItem> {
+    if (file.size < DIRECT_UPLOAD_THRESHOLD) {
+      const form = new FormData();
+      if (folderId) {
+        form.append("folder_id", folderId);
+      }
+      form.append("file", file);
+
+      const response = await apiClient.post<APIResponse<FileItem[]>>("/v1/files/upload", form, {
+        onUploadProgress: (evt) => {
+          if (evt.total && evt.total > 0) {
+            onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+          }
+        },
+      });
+
+      const items = unwrap(response.data, "Gagal mengunggah file");
+      onProgress(100);
+      return items[0];
+    }
+
+    // Chunked upload for >= 16MB files (Cloudflare Tunnel safe + max LAN speed)
+    const init = unwrap(
+      await this.api.POST<InitUploadResponse>("/v1/uploads/init", {
+        folderId,
+        filename: file.name,
+        mimeType: file.type || "application/octet-stream",
+        totalSize: file.size,
+      }),
+      "Gagal memulai unggahan"
+    );
+
+    const chunkSize = init.chunkSize;
+    const totalChunks = init.totalChunks;
+    const chunkProgress = new Array<number>(totalChunks).fill(0);
+    let nextChunk = 0;
+
+    const reportTotal = () => {
+      const uploadedBytes = chunkProgress.reduce((acc, v) => acc + v, 0);
+      const pct = Math.min(99, Math.round((uploadedBytes / Math.max(1, file.size)) * 100));
+      onProgress(pct);
+    };
+
+    const workerCount = Math.min(3, totalChunks);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = nextChunk++;
+        if (index >= totalChunks) break;
+
+        const start = index * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const slice = file.slice(start, end);
+
+        await apiClient.put(`/v1/uploads/${init.uploadId}/chunks/${index}`, slice, {
+          headers: {
+            "Content-Type": "application/octet-stream",
+          },
+          onUploadProgress: (evt) => {
+            chunkProgress[index] = evt.loaded;
+            reportTotal();
+          },
+        });
+        chunkProgress[index] = end - start;
+        reportTotal();
+      }
+    });
+
+    await Promise.all(workers);
+
+    const completed = unwrap(
+      await this.api.POST<FileItem>(`/v1/uploads/${init.uploadId}/complete`, {}),
+      "Gagal menyelesaikan unggahan"
+    );
+    onProgress(100);
+    return completed;
+  }
+}
+
+export const vaultService = new VaultService();

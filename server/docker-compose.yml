@@ -1,0 +1,13 @@
+services:
+  fanvault-server:
+    build: .
+    container_name: fanvault-server
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - STORAGE_DIR=/data/storage
+      - DATABASE_URL=sqlite:///data/storage/fanvault.db
+    volumes:
+      - ./storage:/data/storage
