@@ -2,9 +2,12 @@ import type { APIResponse } from "@types";
 import { ApiError } from "@stores/shared";
 import API from "@stores/shared/api";
 import type {
+  AdminInsightsMode,
+  AdminInsightsResponse,
   AdminUserItem,
   CreateUserRequest,
   CreateUserResponse,
+  DuplicatesResponse,
   ResetPasswordResponse,
   TrashActionInput,
   TrashActionResult,
@@ -73,6 +76,27 @@ class AdminService {
     return unwrap(
       await this.api.DELETE<TrashActionResult>("/v1/admin/trash/empty"),
       "Gagal mengosongkan kotak sampah"
+    );
+  }
+
+  async getDuplicates(): Promise<DuplicatesResponse> {
+    return unwrap(
+      await this.api.GET<DuplicatesResponse>("/v1/admin/duplicates"),
+      "Gagal memuat daftar file duplikat"
+    );
+  }
+
+  async getFileInsights(
+    mode: AdminInsightsMode = "stale",
+    limit?: number
+  ): Promise<AdminInsightsResponse> {
+    const params: Record<string, string | number> = { mode };
+    if (typeof limit === "number") {
+      params.limit = limit;
+    }
+    return unwrap(
+      await this.api.GET<AdminInsightsResponse>("/v1/admin/insights", { params }),
+      "Gagal memuat analisis file"
     );
   }
 }

@@ -25,7 +25,35 @@ export interface DiscoveredLanServer {
   port: number;
 }
 
+export interface DiscoverLanOptions {
+  autoApply?: boolean;
+  retryUntilMs?: number;
+}
+
+export interface ProbeOptions {
+  skipAutoDiscover?: boolean;
+  silent?: boolean;
+}
+
 const STORAGE_KEY = "fanvault.network";
+const DEFAULT_LOOPBACK_URL = "http://127.0.0.1:7103";
+const DEFAULT_DISCOVER_RETRY_MS = 8000;
+const DISCOVER_RETRY_BACKOFF_MS = 500;
+
+let activeDiscoveryPromise: Promise<DiscoveredLanServer[]> | null = null;
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function isDefaultLoopbackUrl(url: string): boolean {
+  const clean = normalizeServerUrl(url);
+  return !clean || clean === DEFAULT_LOOPBACK_URL || clean === "http://localhost:7103";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -72,7 +100,7 @@ function getDefaultUrls(): PersistedNetworkConfig {
     }
 
     const origin = window.location.origin;
-    const isTauri = "__TAURI_INTERNALS__" in window;
+    const isTauri = isTauriRuntime();
     if (!isTauri && origin.startsWith("http")) {
       const host = window.location.hostname;
       if (isLocalHostname(host) && !localUrl && window.location.port !== "1420") {
@@ -84,7 +112,7 @@ function getDefaultUrls(): PersistedNetworkConfig {
   }
 
   if (!localUrl && !remoteUrl) {
-    localUrl = "http://127.0.0.1:3000";
+    localUrl = DEFAULT_LOOPBACK_URL;
   }
 
   return { localUrl, remoteUrl };
@@ -144,13 +172,14 @@ interface NetworkState {
   remoteUrl: string;
   activeUrl: string;
   mode: NetworkMode;
+  isAutoDiscovering: boolean;
   serverId: string | null;
   latencyMs: number | null;
   lastCheckedAt: number | null;
   setEndpoints: (localUrl: string, remoteUrl: string) => Promise<void>;
-  probeBestEndpoint: (fetchImpl?: typeof fetch) => Promise<NetworkMode>;
+  probeBestEndpoint: (fetchImpl?: typeof fetch, options?: ProbeOptions) => Promise<NetworkMode>;
   failoverToRemote: () => boolean;
-  discoverLanViaTauri: () => Promise<DiscoveredLanServer[]>;
+  discoverLanViaTauri: (options?: DiscoverLanOptions) => Promise<DiscoveredLanServer[]>;
   getActiveUrl: () => string;
 }
 
@@ -159,15 +188,16 @@ const initial = getDefaultUrls();
 export const useNetworkStore = create<NetworkState>((set, get) => ({
   localUrl: initial.localUrl,
   remoteUrl: initial.remoteUrl,
-  activeUrl: initial.localUrl || initial.remoteUrl || "http://127.0.0.1:3000",
+  activeUrl: initial.localUrl || initial.remoteUrl || DEFAULT_LOOPBACK_URL,
   mode: "probing",
+  isAutoDiscovering: false,
   serverId: null,
   latencyMs: null,
   lastCheckedAt: null,
 
   getActiveUrl: () => {
     const state = get();
-    return state.activeUrl || state.localUrl || state.remoteUrl || "http://127.0.0.1:3000";
+    return state.activeUrl || state.localUrl || state.remoteUrl || DEFAULT_LOOPBACK_URL;
   },
 
   setEndpoints: async (rawLocal: string, rawRemote: string) => {
@@ -177,18 +207,24 @@ export const useNetworkStore = create<NetworkState>((set, get) => ({
     set({
       localUrl,
       remoteUrl,
-      activeUrl: localUrl || remoteUrl || "http://127.0.0.1:3000",
+      activeUrl: localUrl || remoteUrl || DEFAULT_LOOPBACK_URL,
     });
-    await get().probeBestEndpoint();
+    await get().probeBestEndpoint(fetch, {
+      skipAutoDiscover: Boolean(localUrl || remoteUrl),
+    });
   },
 
-  probeBestEndpoint: async (fetchImpl: typeof fetch = fetch) => {
-    const { localUrl, remoteUrl } = get();
-    set({ mode: "probing" });
+  probeBestEndpoint: async (fetchImpl: typeof fetch = fetch, options?: ProbeOptions) => {
+    const { localUrl, remoteUrl, mode: prevMode } = get();
+    const preserveConnectedBadge =
+      Boolean(options?.silent) && (prevMode === "local" || prevMode === "remote");
+    if (!preserveConnectedBadge) {
+      set({ mode: "probing" });
+    }
 
-    // Priority 1: Try LAN local server with fast 450ms timeout
+    // Priority 1: Try LAN local server with fast 600ms timeout
     if (localUrl) {
-      const localRes = await probeEndpoint(localUrl, 450, fetchImpl);
+      const localRes = await probeEndpoint(localUrl, 600, fetchImpl);
       if (localRes.ok) {
         set({
           activeUrl: localUrl,
@@ -216,8 +252,40 @@ export const useNetworkStore = create<NetworkState>((set, get) => ({
       }
     }
 
+    // Priority 3: On native Tauri builds, automatically discover LAN server with retry
+    // before reporting offline (replaces unreachable/default 127.0.0.1:3000 too).
+    if (!options?.skipAutoDiscover && isTauriRuntime()) {
+      const found = await get().discoverLanViaTauri({
+        autoApply: false,
+        retryUntilMs: DEFAULT_DISCOVER_RETRY_MS,
+      });
+      if (found.length > 0) {
+        const discoveredUrl = normalizeServerUrl(found[0].url);
+        const currentRemote = get().remoteUrl;
+        saveNetworkConfig({ localUrl: discoveredUrl, remoteUrl: currentRemote });
+        set({
+          localUrl: discoveredUrl,
+          activeUrl: discoveredUrl,
+        });
+
+        const discoveredRes = await probeEndpoint(discoveredUrl, 1500, fetchImpl);
+        if (discoveredRes.ok) {
+          set({
+            localUrl: discoveredUrl,
+            activeUrl: discoveredUrl,
+            mode: "local",
+            serverId: discoveredRes.serverId,
+            latencyMs: discoveredRes.latencyMs,
+            lastCheckedAt: Date.now(),
+          });
+          return "local";
+        }
+      }
+    }
+
+    const latest = get();
     set({
-      activeUrl: localUrl || remoteUrl || "http://127.0.0.1:3000",
+      activeUrl: latest.localUrl || latest.remoteUrl || DEFAULT_LOOPBACK_URL,
       mode: "offline",
       latencyMs: null,
       lastCheckedAt: Date.now(),
@@ -238,18 +306,66 @@ export const useNetworkStore = create<NetworkState>((set, get) => ({
     return false;
   },
 
-  discoverLanViaTauri: async () => {
-    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+  discoverLanViaTauri: async (options?: DiscoverLanOptions) => {
+    if (!isTauriRuntime()) {
       return [];
     }
-    try {
-      const found = await invoke<DiscoveredLanServer[]>("discover_lan_server");
-      if (found.length > 0 && !get().localUrl) {
-        await get().setEndpoints(found[0].url, get().remoteUrl);
+
+    const autoApply = options?.autoApply ?? true;
+    const retryUntilMs = Math.max(1000, options?.retryUntilMs ?? DEFAULT_DISCOVER_RETRY_MS);
+
+    if (activeDiscoveryPromise) {
+      const found = await activeDiscoveryPromise;
+      if (autoApply && found.length > 0) {
+        const discoveredUrl = normalizeServerUrl(found[0].url);
+        if (discoveredUrl && discoveredUrl !== get().localUrl) {
+          await get().setEndpoints(discoveredUrl, get().remoteUrl);
+        }
       }
       return found;
-    } catch {
-      return [];
     }
+
+    const runDiscovery = (async (): Promise<DiscoveredLanServer[]> => {
+      set({ isAutoDiscovering: true });
+      const deadline = Date.now() + retryUntilMs;
+
+      try {
+        let attempt = 0;
+        while (attempt === 0 || Date.now() < deadline) {
+          attempt += 1;
+          try {
+            const found = await invoke<DiscoveredLanServer[]>("discover_lan_server");
+            if (found.length > 0) {
+              return found;
+            }
+          } catch {
+            // Retry until deadline in case Wi-Fi / mDNS is still settling
+          }
+
+          const remaining = deadline - Date.now();
+          if (remaining <= DISCOVER_RETRY_BACKOFF_MS) {
+            break;
+          }
+          await sleep(Math.min(DISCOVER_RETRY_BACKOFF_MS, remaining));
+        }
+
+        return [];
+      } finally {
+        set({ isAutoDiscovering: false });
+        activeDiscoveryPromise = null;
+      }
+    })();
+
+    activeDiscoveryPromise = runDiscovery;
+    const found = await runDiscovery;
+
+    if (autoApply && found.length > 0) {
+      const discoveredUrl = normalizeServerUrl(found[0].url);
+      if (discoveredUrl) {
+        await get().setEndpoints(discoveredUrl, get().remoteUrl);
+      }
+    }
+
+    return found;
   },
 }));

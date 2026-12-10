@@ -1,30 +1,40 @@
-import { useEffect, useRef, useState } from "react";
+import type React from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
   ChevronRight,
   Download,
   FileText,
+  Film,
   Info,
+  Loader2,
   PencilLine,
+  Pin,
   Trash2,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useSWRConfig } from "swr";
+import { FileMetadataList } from "@components/FileMetadataList";
 import { ThumbHashCanvas } from "@components/ThumbHashCanvas";
 import {
   buildMediaUrl,
   getApiErrorMessage,
+  isBrowserRenderableOriginal,
   peekMediaUrl,
   prefetchMedia,
   useCachedMedia,
   useRenameFileMutation,
+  vaultService,
   type FileItem,
+  type VaultContentsResponse,
 } from "@stores/index";
 import { formatBytes, formatShortDate } from "@utils/format";
 import { AnimatePresence, motion } from "motion/react";
+import { splitFileName } from "../../../utils/filename";
 
 interface LightboxProps {
   files: FileItem[];
@@ -37,7 +47,47 @@ interface LightboxProps {
   onDelete: (file: FileItem) => void;
 }
 
+type SlideDirection = -1 | 0 | 1;
+type VideoPlaybackMode = "original" | "stream" | "unsupported";
+
 const IOS_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 40;
+const WHEEL_ZOOM_FACTOR = 1.25;
+const BUTTON_ZOOM_FACTOR = 1.35;
+const DOUBLE_CLICK_ZOOM = 2.5;
+const AUTO_ORIGINAL_MAX_BYTES = 40 * 1024 * 1024;
+const GESTURE_LOCK_PX = 10;
+const SWIPE_NAV_THRESHOLD_PX = 56;
+const SWIPE_FLICK_MIN_PX = 28;
+const SWIPE_FLICK_VELOCITY = 0.35; // px/ms
+const SWIPE_DISMISS_THRESHOLD_PX = 105;
+const DOUBLE_TAP_MAX_DELAY_MS = 300;
+const DOUBLE_TAP_MAX_DIST_PX = 36;
+const VIDEO_BLANK_CHECK_MS = 700;
+
+const SLIDE_VARIANTS = {
+  enter: (dir: SlideDirection) => ({
+    x: dir * 80,
+    opacity: 0,
+  }),
+  center: {
+    x: 0,
+    opacity: 1,
+  },
+  exit: (dir: SlideDirection) => ({
+    x: -dir * 80,
+    opacity: 0,
+  }),
+};
+
+function isLightboxHistoryState(state: unknown): boolean {
+  return Boolean(
+    state &&
+      typeof state === "object" &&
+      (state as { fanvaultLightbox?: boolean }).fanvaultLightbox === true
+  );
+}
 
 export function Lightbox({
   files,
@@ -49,39 +99,809 @@ export function Lightbox({
   onDownload,
   onDelete,
 }: LightboxProps) {
-  const [zoomed, setZoomed] = useState(false);
-  const [infoOpen, setInfoOpen] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [draftName, setDraftName] = useState("");
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [zoom, setZoom] = useState(MIN_ZOOM);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [smoothTransform, setSmoothTransform] = useState(false);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const [imgNatural, setImgNatural] = useState<{
+    fileId: string;
+    width: number;
+    height: number;
+  } | null>(null);
 
+  const [slideDirection, setSlideDirection] = useState<SlideDirection>(0);
+  const [swipeOffset, setSwipeOffset] = useState({ x: 0, y: 0 });
+  const [isSwipeDragging, setIsSwipeDragging] = useState(false);
+
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [infoPinned, setInfoPinned] = useState(false);
+
+  const [renaming, setRenaming] = useState(false);
+  const [draftStem, setDraftStem] = useState("");
+  const [seenAtOverrides, setSeenAtOverrides] = useState<Record<string, number>>({});
+
+  const [videoState, setVideoState] = useState<{
+    fileId: string;
+    mode: VideoPlaybackMode;
+    transcoding: boolean;
+  } | null>(null);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const videoCheckTimerRef = useRef<number | null>(null);
+  const lastMarkedFileIdRef = useRef<string | null>(null);
+  const pendingSeenUpdatesRef = useRef<Map<string, number>>(new Map());
+
+  const zoomRef = useRef(MIN_ZOOM);
+  const panRef = useRef({ x: 0, y: 0 });
+  const didDragRef = useRef(false);
+  const suppressBackdropClickUntilRef = useRef(0);
+  const suppressDoubleClickUntilRef = useRef(0);
+
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+
+  const hadMultiTouchRef = useRef(false);
+  const pinchStateRef = useRef<{
+    startDist: number;
+    startMidX: number;
+    startMidY: number;
+    startZoom: number;
+    startPan: { x: number; y: number };
+  } | null>(null);
+  const touchPanRef = useRef<{
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+  const touchSwipeRef = useRef<{
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    startTime: number;
+    axis: "x" | "y" | "y-up" | null;
+    startedOnMedia: boolean;
+  } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+
+  const pushedHistoryRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const { mutate } = useSWRConfig();
   const { trigger: renameFile, isMutating: isRenaming } = useRenameFileMutation();
 
+  const isOpen = activeId !== null;
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
   const index = activeId ? files.findIndex((f) => f.id === activeId) : -1;
   const activeFile = index >= 0 ? files[index] : null;
+  const activeFileId = activeFile?.id ?? null;
   const hasPrev = index > 0;
   const hasNext = index >= 0 && index < files.length - 1;
 
   const isImage = activeFile?.mediaKind === "image";
+  const canLoadOriginal = Boolean(
+    isImage && activeFile && isBrowserRenderableOriginal(activeFile.mimeType, activeFile.name)
+  );
+  const warmOriginalUrl =
+    canLoadOriginal && activeFile ? peekMediaUrl(activeFile.id, "original") : null;
+  const shouldLoadOriginal = Boolean(
+    canLoadOriginal &&
+      activeFile &&
+      (activeFile.sizeBytes <= AUTO_ORIGINAL_MAX_BYTES || zoom > 1.05 || Boolean(warmOriginalUrl))
+  );
+
   const { url: previewUrl } = useCachedMedia(
     isImage && activeFile ? activeFile.id : null,
     "preview",
     activeFile?.thumbStatus
   );
+  const { url: originalUrl, status: originalStatus } = useCachedMedia(
+    shouldLoadOriginal && activeFile ? activeFile.id : null,
+    "original",
+    "ready"
+  );
   const thumbFallbackUrl =
     isImage && activeFile ? peekMediaUrl(activeFile.id, "thumb") : null;
-  const displayUrl = previewUrl ?? thumbFallbackUrl;
+  const displayUrl = originalUrl ?? previewUrl ?? thumbFallbackUrl;
+
+  const { stem: activeStem, ext: activeExt } = activeFile
+    ? splitFileName(activeFile.name)
+    : { stem: "", ext: "" };
+
+  const infoVisible = infoPinned || infoOpen;
+
+  const videoMode: VideoPlaybackMode =
+    activeFile && videoState?.fileId === activeFile.id ? videoState.mode : "original";
+  const videoTranscoding =
+    activeFile && videoState?.fileId === activeFile.id ? videoState.transcoding : false;
+
+  const clearVideoCheckTimer = useCallback(() => {
+    if (videoCheckTimerRef.current !== null) {
+      window.clearTimeout(videoCheckTimerRef.current);
+      videoCheckTimerRef.current = null;
+    }
+  }, []);
+
+  const toggleInfoOpen = useCallback(() => {
+    if (infoPinned) {
+      setInfoPinned(false);
+      setInfoOpen(false);
+    } else {
+      setInfoOpen((v) => !v);
+    }
+  }, [infoPinned]);
+
+  const closeInfoPanel = useCallback(() => {
+    setInfoOpen(false);
+    setInfoPinned(false);
+  }, []);
 
   useEffect(() => {
-    setZoomed(false);
+    return () => {
+      clearVideoCheckTimer();
+    };
+  }, [clearVideoCheckTimer]);
+
+  const applyTransform = useCallback(
+    (nextZoom: number, nextPan: { x: number; y: number }, smooth: boolean) => {
+      zoomRef.current = nextZoom;
+      panRef.current = nextPan;
+      setSmoothTransform(smooth);
+      setZoom(nextZoom);
+      setPan(nextPan);
+    },
+    []
+  );
+
+  const resetZoomAndPan = useCallback(
+    (smooth = true) => {
+      dragRef.current = null;
+      setIsDragging(false);
+      applyTransform(MIN_ZOOM, { x: 0, y: 0 }, smooth);
+    },
+    [applyTransform]
+  );
+
+  const zoomByFactor = useCallback(
+    (factor: number, smooth: boolean, anchor?: { clientX: number; clientY: number }) => {
+      const prevZoom = zoomRef.current;
+      const rawNext = prevZoom * factor;
+      const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, rawNext));
+      const nextZoom = clamped <= 1.01 ? MIN_ZOOM : Number(clamped.toFixed(4));
+
+      if (nextZoom <= MIN_ZOOM) {
+        applyTransform(MIN_ZOOM, { x: 0, y: 0 }, smooth);
+        return;
+      }
+
+      const prevPan = panRef.current;
+      const ratio = nextZoom / prevZoom;
+      if (anchor && stageRef.current) {
+        const rect = stageRef.current.getBoundingClientRect();
+        const cx = anchor.clientX - (rect.left + rect.width / 2);
+        const cy = anchor.clientY - (rect.top + rect.height / 2);
+        applyTransform(
+          nextZoom,
+          {
+            x: cx - (cx - prevPan.x) * ratio,
+            y: cy - (cy - prevPan.y) * ratio,
+          },
+          smooth
+        );
+      } else {
+        applyTransform(
+          nextZoom,
+          {
+            x: prevPan.x * ratio,
+            y: prevPan.y * ratio,
+          },
+          smooth
+        );
+      }
+    },
+    [applyTransform]
+  );
+
+  const navigatePrev = useCallback(() => {
+    if (!hasPrev) return;
+    setSlideDirection(-1);
+    onSelectId(files[index - 1].id);
+  }, [files, hasPrev, index, onSelectId]);
+
+  const navigateNext = useCallback(() => {
+    if (!hasNext) return;
+    setSlideDirection(1);
+    onSelectId(files[index + 1].id);
+  }, [files, hasNext, index, onSelectId]);
+
+  const requestClose = useCallback(() => {
+    if (pushedHistoryRef.current) {
+      pushedHistoryRef.current = false;
+      if (isLightboxHistoryState(window.history.state)) {
+        window.history.back();
+      }
+    }
+    onCloseRef.current();
+  }, []);
+
+  // Keep gesture callback refs fresh so native touch listeners stay attached cleanly
+  const isImageRef = useRef(isImage);
+  isImageRef.current = isImage;
+  const hasPrevRef = useRef(hasPrev);
+  hasPrevRef.current = hasPrev;
+  const hasNextRef = useRef(hasNext);
+  hasNextRef.current = hasNext;
+  const navigatePrevRef = useRef(navigatePrev);
+  navigatePrevRef.current = navigatePrev;
+  const navigateNextRef = useRef(navigateNext);
+  navigateNextRef.current = navigateNext;
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+  const applyTransformRef = useRef(applyTransform);
+  applyTransformRef.current = applyTransform;
+  const resetZoomAndPanRef = useRef(resetZoomAndPan);
+  resetZoomAndPanRef.current = resetZoomAndPan;
+  const zoomByFactorRef = useRef(zoomByFactor);
+  zoomByFactorRef.current = zoomByFactor;
+
+  const triggerStreamFallback = useCallback(
+    (fileId: string) => {
+      clearVideoCheckTimer();
+      setVideoState((prev) => {
+        if (prev && prev.fileId === fileId && prev.mode !== "original") {
+          return prev;
+        }
+        return { fileId, mode: "stream", transcoding: true };
+      });
+    },
+    [clearVideoCheckTimer]
+  );
+
+  const scheduleBlankVideoCheck = useCallback(
+    (fileId: string, el: HTMLVideoElement) => {
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        clearVideoCheckTimer();
+        return;
+      }
+      if (videoCheckTimerRef.current !== null) return;
+      videoCheckTimerRef.current = window.setTimeout(() => {
+        videoCheckTimerRef.current = null;
+        const currentEl = videoElRef.current;
+        if (!currentEl) return;
+        if (currentEl.videoWidth === 0 && currentEl.videoHeight === 0) {
+          triggerStreamFallback(fileId);
+        }
+      }, VIDEO_BLANK_CHECK_MS);
+    },
+    [clearVideoCheckTimer, triggerStreamFallback]
+  );
+
+  // Synthetic history entry so Back closes Lightbox instead of leaving the folder route
+  useEffect(() => {
+    if (isOpen) {
+      if (!pushedHistoryRef.current) {
+        window.history.pushState({ fanvaultLightbox: true }, "");
+        pushedHistoryRef.current = true;
+      }
+
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+
+      const onPopState = () => {
+        if (!pushedHistoryRef.current) return;
+        pushedHistoryRef.current = false;
+        onCloseRef.current();
+      };
+
+      window.addEventListener("popstate", onPopState);
+      return () => {
+        window.removeEventListener("popstate", onPopState);
+        document.body.style.overflow = prevOverflow;
+      };
+    }
+
+    clearVideoCheckTimer();
+    setInfoOpen(false);
+    setSlideDirection(0);
+    setSwipeOffset({ x: 0, y: 0 });
+    setIsSwipeDragging(false);
+
+    if (pushedHistoryRef.current) {
+      pushedHistoryRef.current = false;
+      if (isLightboxHistoryState(window.history.state)) {
+        window.history.back();
+      }
+    }
+    return undefined;
+  }, [isOpen, clearVideoCheckTimer]);
+
+  // Reset zoom, pan, swipe offsets, video timer, and inline rename whenever active file changes
+  useEffect(() => {
+    resetZoomAndPan(false);
     setRenaming(false);
-  }, [activeId]);
+    setSwipeOffset({ x: 0, y: 0 });
+    setIsSwipeDragging(false);
+    clearVideoCheckTimer();
+    hadMultiTouchRef.current = false;
+    pinchStateRef.current = null;
+    touchPanRef.current = null;
+    touchSwipeRef.current = null;
+    lastTapRef.current = null;
+  }, [activeId, resetZoomAndPan, clearVideoCheckTimer]);
+
+  const flushSeenUpdates = useCallback(() => {
+    if (pendingSeenUpdatesRef.current.size === 0) return;
+    const updates = new Map(pendingSeenUpdatesRef.current);
+    pendingSeenUpdatesRef.current.clear();
+
+    void mutate(
+      (key) => Array.isArray(key) && key[0] === "vault" && key[1] === "contents",
+      (current?: VaultContentsResponse) => {
+        if (!current) return current;
+        let changed = false;
+        const nextFiles = current.files.map((f) => {
+          const seenAt = updates.get(f.id);
+          if (seenAt !== undefined && f.lastSeenAt !== seenAt) {
+            changed = true;
+            return { ...f, lastSeenAt: seenAt };
+          }
+          return f;
+        });
+        return changed ? { ...current, files: nextFiles } : current;
+      },
+      { revalidate: true }
+    );
+  }, [mutate]);
+
+  // Record lastSeenAt whenever a file opens in Lightbox (fire-and-forget, deduplicated per open)
+  useEffect(() => {
+    if (!activeFileId) {
+      lastMarkedFileIdRef.current = null;
+      flushSeenUpdates();
+      return;
+    }
+    if (lastMarkedFileIdRef.current === activeFileId) return;
+    lastMarkedFileIdRef.current = activeFileId;
+
+    void vaultService
+      .markFileSeen(activeFileId)
+      .then((res) => {
+        const ts = typeof res?.lastSeenAt === "number" ? res.lastSeenAt : Date.now();
+        pendingSeenUpdatesRef.current.set(activeFileId, ts);
+        setSeenAtOverrides((prev) => ({ ...prev, [activeFileId]: ts }));
+        if (!isOpenRef.current) {
+          flushSeenUpdates();
+        }
+      })
+      .catch(() => {
+        // Ignore transient tracking failures so viewing is never interrupted
+      });
+  }, [activeFileId, flushSeenUpdates]);
+
+  useEffect(() => {
+    return () => {
+      flushSeenUpdates();
+    };
+  }, [flushSeenUpdates]);
 
   useEffect(() => {
     if (activeFile) {
-      setDraftName(activeFile.name);
+      setDraftStem(splitFileName(activeFile.name).stem);
     }
   }, [activeFile?.name]);
+
+  const hasActiveFile = Boolean(activeFile);
+
+  // Track stage box size via ResizeObserver for crisp native-pixel zoom layout
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!hasActiveFile || !stageEl) return;
+
+    const updateSize = () => {
+      const width = stageEl.clientWidth;
+      const height = stageEl.clientHeight;
+      setStageSize((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height }
+      );
+    };
+
+    updateSize();
+
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", updateSize);
+      return () => window.removeEventListener("resize", updateSize);
+    }
+
+    const observer = new ResizeObserver(() => {
+      updateSize();
+    });
+    observer.observe(stageEl);
+    return () => observer.disconnect();
+  }, [hasActiveFile]);
+
+  // Non-passive wheel listener on the stage so scroll-wheel zooms smoothly without scrolling the page
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!activeFile || !stageEl) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (!isImage || e.deltaY === 0) return;
+
+      const step = Math.min(2, Math.max(0.35, Math.abs(e.deltaY) / 100));
+      const factor = Math.pow(WHEEL_ZOOM_FACTOR, step);
+      zoomByFactor(e.deltaY < 0 ? factor : 1 / factor, false, {
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+    };
+
+    stageEl.addEventListener("wheel", handleWheel, { passive: false });
+    return () => stageEl.removeEventListener("wheel", handleWheel);
+  }, [activeFile, isImage, zoomByFactor]);
+
+  // Rock-solid multi-touch gesture system: 2-finger pinch-to-zoom, 1-finger pan when zoomed,
+  // double-tap zoom toggle, and axis-locked horizontal swipe / downward dismiss (never on pinch!)
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!hasActiveFile || !stageEl) return;
+
+    const initPinch = (touches: TouchList) => {
+      const t0 = touches[0];
+      const t1 = touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+      pinchStateRef.current = {
+        startDist: Math.max(10, dist),
+        startMidX: midX,
+        startMidY: midY,
+        startZoom: zoomRef.current,
+        startPan: { ...panRef.current },
+      };
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      const target = e.target as HTMLElement | null;
+
+      // Immediately enter safe multi-touch mode when 2+ fingers touch the stage
+      if (e.touches.length >= 2) {
+        hadMultiTouchRef.current = true;
+        didDragRef.current = true;
+        touchSwipeRef.current = null;
+        touchPanRef.current = null;
+        lastTapRef.current = null;
+        setIsSwipeDragging(false);
+        setSwipeOffset({ x: 0, y: 0 });
+        if (e.touches.length === 2 && isImageRef.current) {
+          initPinch(e.touches);
+        }
+        return;
+      }
+
+      if (e.touches.length !== 1) return;
+      if (target?.closest("button, a, input, video")) return;
+
+      const touch = e.touches[0];
+
+      // If still inside a multi-touch session, never start a swipe/dismiss
+      if (hadMultiTouchRef.current) {
+        if (isImageRef.current && zoomRef.current > 1.01) {
+          touchPanRef.current = {
+            startX: touch.clientX,
+            startY: touch.clientY,
+            originX: panRef.current.x,
+            originY: panRef.current.y,
+            moved: false,
+          };
+        }
+        return;
+      }
+
+      if (isImageRef.current && zoomRef.current > 1.01) {
+        touchPanRef.current = {
+          startX: touch.clientX,
+          startY: touch.clientY,
+          originX: panRef.current.x,
+          originY: panRef.current.y,
+          moved: false,
+        };
+        touchSwipeRef.current = {
+          startX: touch.clientX,
+          startY: touch.clientY,
+          lastX: touch.clientX,
+          lastY: touch.clientY,
+          startTime: Date.now(),
+          axis: null,
+          startedOnMedia: Boolean(target?.closest("[data-lightbox-media]")),
+        };
+        return;
+      }
+
+      touchSwipeRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastX: touch.clientX,
+        lastY: touch.clientY,
+        startTime: Date.now(),
+        axis: null,
+        startedOnMedia: Boolean(target?.closest("[data-lightbox-media]")),
+      };
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      // 2-finger pinch-to-zoom anchored to midpoint
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        if (!hadMultiTouchRef.current) {
+          hadMultiTouchRef.current = true;
+          didDragRef.current = true;
+          touchSwipeRef.current = null;
+          touchPanRef.current = null;
+          lastTapRef.current = null;
+          setIsSwipeDragging(false);
+          setSwipeOffset({ x: 0, y: 0 });
+        }
+
+        if (!isImageRef.current) return;
+        if (!pinchStateRef.current) {
+          initPinch(e.touches);
+        }
+        const ps = pinchStateRef.current;
+        if (!ps) return;
+
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+
+        const rawZoom = ps.startZoom * (dist / ps.startDist);
+        const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, rawZoom));
+        const nextZoom = clamped <= 1.01 ? MIN_ZOOM : Number(clamped.toFixed(4));
+
+        if (nextZoom <= MIN_ZOOM) {
+          applyTransformRef.current(MIN_ZOOM, { x: 0, y: 0 }, false);
+          return;
+        }
+
+        const rect = stageEl.getBoundingClientRect();
+        const stageCx = rect.left + rect.width / 2;
+        const stageCy = rect.top + rect.height / 2;
+        const startCx = ps.startMidX - stageCx;
+        const startCy = ps.startMidY - stageCy;
+        const curCx = midX - stageCx;
+        const curCy = midY - stageCy;
+        const ratio = nextZoom / ps.startZoom;
+
+        applyTransformRef.current(
+          nextZoom,
+          {
+            x: curCx - (startCx - ps.startPan.x) * ratio,
+            y: curCy - (startCy - ps.startPan.y) * ratio,
+          },
+          false
+        );
+        return;
+      }
+
+      if (e.touches.length > 2) {
+        e.preventDefault();
+        hadMultiTouchRef.current = true;
+        return;
+      }
+
+      if (e.touches.length !== 1) return;
+      const touch = e.touches[0];
+
+      // 1-finger pan when zoomed in (including smooth continuation after releasing 1 finger of a pinch)
+      const tp = touchPanRef.current;
+      if (tp && isImageRef.current && zoomRef.current > 1.01) {
+        e.preventDefault();
+        const dx = touch.clientX - tp.startX;
+        const dy = touch.clientY - tp.startY;
+        if (Math.hypot(dx, dy) > 4) {
+          tp.moved = true;
+          didDragRef.current = true;
+        }
+        const nextPan = {
+          x: tp.originX + dx,
+          y: tp.originY + dy,
+        };
+        panRef.current = nextPan;
+        setSmoothTransform(false);
+        setPan(nextPan);
+        return;
+      }
+
+      // Safe mode after a pinch: never allow swipe-to-dismiss or swipe-nav until all fingers leave
+      if (hadMultiTouchRef.current) {
+        e.preventDefault();
+        return;
+      }
+
+      // 1-finger swipe navigation or downward dismiss when at 1x zoom
+      const sw = touchSwipeRef.current;
+      if (!sw || zoomRef.current > 1.01) return;
+
+      const dx = touch.clientX - sw.startX;
+      const dy = touch.clientY - sw.startY;
+      sw.lastX = touch.clientX;
+      sw.lastY = touch.clientY;
+
+      if (!sw.axis) {
+        if (Math.hypot(dx, dy) < GESTURE_LOCK_PX) return;
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          sw.axis = "x";
+        } else if (dy > 0) {
+          sw.axis = "y";
+        } else {
+          sw.axis = "y-up";
+        }
+      }
+
+      if (sw.axis === "x") {
+        e.preventDefault();
+        didDragRef.current = true;
+        const atEdge = (dx > 0 && !hasPrevRef.current) || (dx < 0 && !hasNextRef.current);
+        const dampedX = atEdge ? dx * 0.28 : dx;
+        setIsSwipeDragging(true);
+        setSwipeOffset({ x: dampedX, y: 0 });
+      } else if (sw.axis === "y") {
+        e.preventDefault();
+        didDragRef.current = true;
+        setIsSwipeDragging(true);
+        setSwipeOffset({ x: 0, y: Math.max(0, dy) });
+      }
+    };
+
+    const handleTouchEndOrCancel = (e: TouchEvent) => {
+      // Transitioning from 2 fingers down to 1 finger while pinching
+      if (e.touches.length === 1 && hadMultiTouchRef.current) {
+        pinchStateRef.current = null;
+        if (isImageRef.current && zoomRef.current > 1.01) {
+          const remaining = e.touches[0];
+          touchPanRef.current = {
+            startX: remaining.clientX,
+            startY: remaining.clientY,
+            originX: panRef.current.x,
+            originY: panRef.current.y,
+            moved: true,
+          };
+        } else {
+          touchPanRef.current = null;
+        }
+        return;
+      }
+
+      if (e.touches.length > 0) return;
+
+      // All fingers have left the screen
+      const wasMultiTouch = hadMultiTouchRef.current;
+      const tp = touchPanRef.current;
+      const sw = touchSwipeRef.current;
+
+      pinchStateRef.current = null;
+      touchPanRef.current = null;
+      touchSwipeRef.current = null;
+      hadMultiTouchRef.current = false;
+
+      if (wasMultiTouch) {
+        suppressBackdropClickUntilRef.current = Date.now() + 260;
+        didDragRef.current = false;
+        setIsSwipeDragging(false);
+        setSwipeOffset({ x: 0, y: 0 });
+        if (zoomRef.current <= 1.01) {
+          applyTransformRef.current(MIN_ZOOM, { x: 0, y: 0 }, true);
+        }
+        return;
+      }
+
+      if (tp && tp.moved) {
+        suppressBackdropClickUntilRef.current = Date.now() + 220;
+        didDragRef.current = false;
+        return;
+      }
+
+      // Check double-tap on touch image (when barely moved and quick)
+      if (
+        e.type === "touchend" &&
+        sw &&
+        sw.startedOnMedia &&
+        isImageRef.current &&
+        !sw.axis &&
+        e.changedTouches.length > 0
+      ) {
+        const ct = e.changedTouches[0];
+        const moveDist = Math.hypot(ct.clientX - sw.startX, ct.clientY - sw.startY);
+        const duration = Date.now() - sw.startTime;
+        if (moveDist < 12 && duration < 280) {
+          const now = Date.now();
+          const prevTap = lastTapRef.current;
+          if (
+            prevTap &&
+            now - prevTap.time <= DOUBLE_TAP_MAX_DELAY_MS &&
+            Math.hypot(ct.clientX - prevTap.x, ct.clientY - prevTap.y) <= DOUBLE_TAP_MAX_DIST_PX
+          ) {
+            lastTapRef.current = null;
+            suppressDoubleClickUntilRef.current = now + 400;
+            suppressBackdropClickUntilRef.current = now + 400;
+            if (zoomRef.current > 1.01) {
+              resetZoomAndPanRef.current(true);
+            } else {
+              zoomByFactorRef.current(DOUBLE_CLICK_ZOOM / zoomRef.current, true, {
+                clientX: ct.clientX,
+                clientY: ct.clientY,
+              });
+            }
+            return;
+          }
+          lastTapRef.current = { time: now, x: ct.clientX, y: ct.clientY };
+        }
+      }
+
+      // Resolve single-finger swipe navigation or vertical dismiss
+      if (sw && sw.axis && zoomRef.current <= 1.01) {
+        const dx = sw.lastX - sw.startX;
+        const dy = sw.lastY - sw.startY;
+        const dt = Math.max(1, Date.now() - sw.startTime);
+        const vx = dx / dt;
+
+        suppressBackdropClickUntilRef.current = Date.now() + 240;
+        didDragRef.current = false;
+        setIsSwipeDragging(false);
+        setSwipeOffset({ x: 0, y: 0 });
+
+        if (e.type === "touchcancel") return;
+
+        if (sw.axis === "x") {
+          const goPrev =
+            (dx > SWIPE_NAV_THRESHOLD_PX ||
+              (dx > SWIPE_FLICK_MIN_PX && vx > SWIPE_FLICK_VELOCITY)) &&
+            hasPrevRef.current;
+          const goNext =
+            (dx < -SWIPE_NAV_THRESHOLD_PX ||
+              (dx < -SWIPE_FLICK_MIN_PX && vx < -SWIPE_FLICK_VELOCITY)) &&
+            hasNextRef.current;
+          if (goPrev) {
+            navigatePrevRef.current();
+          } else if (goNext) {
+            navigateNextRef.current();
+          }
+        } else if (sw.axis === "y" && dy > SWIPE_DISMISS_THRESHOLD_PX) {
+          requestCloseRef.current();
+        }
+      } else {
+        setIsSwipeDragging(false);
+        setSwipeOffset({ x: 0, y: 0 });
+      }
+    };
+
+    stageEl.addEventListener("touchstart", handleTouchStart, { passive: true });
+    stageEl.addEventListener("touchmove", handleTouchMove, { passive: false });
+    stageEl.addEventListener("touchend", handleTouchEndOrCancel, { passive: true });
+    stageEl.addEventListener("touchcancel", handleTouchEndOrCancel, { passive: true });
+
+    return () => {
+      stageEl.removeEventListener("touchstart", handleTouchStart);
+      stageEl.removeEventListener("touchmove", handleTouchMove);
+      stageEl.removeEventListener("touchend", handleTouchEndOrCancel);
+      stageEl.removeEventListener("touchcancel", handleTouchEndOrCancel);
+    };
+  }, [hasActiveFile]);
 
   // Prefetch neighbor HD previews in the background so Next/Prev swipe is instant
   useEffect(() => {
@@ -100,28 +920,62 @@ export function Lightbox({
       if (renaming) {
         if (e.key === "Escape") {
           e.stopPropagation();
+          setDraftStem(activeStem);
           setRenaming(false);
         }
         return;
       }
-      if (e.key === "Escape") onClose();
-      if (e.key === "ArrowLeft" && hasPrev) onSelectId(files[index - 1].id);
-      if (e.key === "ArrowRight" && hasNext) onSelectId(files[index + 1].id);
-      if (e.key === "i" || e.key === "I") setInfoOpen((v) => !v);
+      if (e.key === "Escape") requestClose();
+      if (e.key === "ArrowLeft" && hasPrev) navigatePrev();
+      if (e.key === "ArrowRight" && hasNext) navigateNext();
+      if (e.key === "i" || e.key === "I") toggleInfoOpen();
+      if (isImage) {
+        if (e.key === "+" || e.key === "=") zoomByFactor(BUTTON_ZOOM_FACTOR, true);
+        if (e.key === "-" || e.key === "_") zoomByFactor(1 / BUTTON_ZOOM_FACTOR, true);
+        if (e.key === "0") resetZoomAndPan(true);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeFile, files, hasNext, hasPrev, index, onClose, onSelectId, renaming]);
+  }, [
+    activeFile,
+    activeStem,
+    hasNext,
+    hasPrev,
+    isImage,
+    navigateNext,
+    navigatePrev,
+    renaming,
+    requestClose,
+    resetZoomAndPan,
+    toggleInfoOpen,
+    zoomByFactor,
+  ]);
+
+  const startRename = () => {
+    if (!activeFile) return;
+    setDraftStem(activeStem);
+    setRenaming(true);
+    window.requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+  };
 
   const handleRenameSubmit = async () => {
     if (!activeFile) return;
-    const trimmed = draftName.trim();
-    if (!trimmed || trimmed === activeFile.name) {
+    const trimmedStem = draftStem.trim();
+    if (!trimmedStem) {
+      toast.error("Nama file wajib diisi");
+      return;
+    }
+    const nextName = `${trimmedStem}${activeExt}`;
+    if (nextName === activeFile.name) {
       setRenaming(false);
       return;
     }
     try {
-      await renameFile({ fileId: activeFile.id, name: trimmed });
+      await renameFile({ fileId: activeFile.id, name: nextName });
       toast.success("Nama file diperbarui");
       setRenaming(false);
     } catch (err) {
@@ -129,17 +983,137 @@ export function Lightbox({
     }
   };
 
+  const handleImageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isImage) return;
+    if (Date.now() < suppressDoubleClickUntilRef.current) return;
+    const target = e.target as HTMLElement | null;
+    if (!target?.closest("[data-lightbox-media]")) return;
+    if (zoomRef.current > 1.01) {
+      resetZoomAndPan(true);
+    } else {
+      zoomByFactor(DOUBLE_CLICK_ZOOM / zoomRef.current, true, {
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") return;
+    if (!isImage || zoomRef.current <= MIN_ZOOM || e.button !== 0) return;
+    e.preventDefault();
+    didDragRef.current = false;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: panRef.current.x,
+      originY: panRef.current.y,
+      moved: false,
+    };
+    setSmoothTransform(false);
+    setIsDragging(true);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (Math.hypot(dx, dy) > 4) {
+      drag.moved = true;
+      didDragRef.current = true;
+    }
+    const nextPan = {
+      x: drag.originX + dx,
+      y: drag.originY + dy,
+    };
+    panRef.current = nextPan;
+    setPan(nextPan);
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (drag.moved) {
+      suppressBackdropClickUntilRef.current = Date.now() + 200;
+    }
+    didDragRef.current = false;
+    dragRef.current = null;
+    setIsDragging(false);
+  };
+
+  const handleStageBackdropClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (renaming) return;
+    if (didDragRef.current || Date.now() < suppressBackdropClickUntilRef.current) {
+      didDragRef.current = false;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target.closest("[data-lightbox-media], button, a, input, video")) {
+      return;
+    }
+    requestClose();
+  };
+
   const canWrite = activeFile ? canWriteFile(activeFile) : false;
   const canDelete = activeFile ? canDeleteFile(activeFile) : false;
 
-  const mediaKindLabel = activeFile
+  const zoomPercent = Math.round(zoom * 100);
+  const effectiveLastSeenAt = activeFile
+    ? (seenAtOverrides[activeFile.id] ?? activeFile.lastSeenAt ?? null)
+    : null;
+
+  const backdropAlpha =
+    swipeOffset.y > 0 ? Math.max(0.35, 1 - swipeOffset.y / 380) : 1;
+
+  const activeImgNatural =
+    activeFile && imgNatural?.fileId === activeFile.id ? imgNatural : null;
+  const aspectW = activeImgNatural?.width || activeFile?.width || 0;
+  const aspectH = activeImgNatural?.height || activeFile?.height || 0;
+
+  let baseW = 0;
+  let baseH = 0;
+  if (isImage && stageSize.width > 0 && stageSize.height > 0 && aspectW > 0 && aspectH > 0) {
+    const maxW = stageSize.width * 0.92;
+    const maxH = stageSize.height * 0.88;
+    const trueMaxEdge = Math.max(
+      activeFile?.width ?? 0,
+      activeFile?.height ?? 0,
+      activeImgNatural?.width ?? 0,
+      activeImgNatural?.height ?? 0
+    );
+    const trueW = aspectW >= aspectH ? trueMaxEdge : trueMaxEdge * (aspectW / aspectH);
+    const trueH = aspectH >= aspectW ? trueMaxEdge : trueMaxEdge * (aspectH / aspectW);
+    const fitScale = Math.min(1, maxW / trueW, maxH / trueH);
+    baseW = trueW * fitScale;
+    baseH = trueH * fitScale;
+  }
+
+  const hasMeasuredBase = baseW > 0 && baseH > 0;
+  const imgStyle: React.CSSProperties = hasMeasuredBase
     ? {
-      image: "Foto",
-      video: "Video",
-      document: "Dokumen",
-      other: "Berkas",
-    }[activeFile.mediaKind]
-    : "";
+      width: Math.round(baseW * zoom),
+      height: Math.round(baseH * zoom),
+      maxWidth: "none",
+      maxHeight: "none",
+      flexShrink: 0,
+      transform: `translate3d(${pan.x}px, ${pan.y}px, 0)`,
+      transition: smoothTransform
+        ? "width 180ms cubic-bezier(0.22, 1, 0.36, 1), height 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1)"
+        : "none",
+    }
+    : {
+      transform: `translate3d(${pan.x}px, ${pan.y}px, 0)`,
+      transition: smoothTransform
+        ? "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)"
+        : "none",
+    };
 
   return (
     <AnimatePresence>
@@ -149,165 +1123,224 @@ export function Lightbox({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.18, ease: IOS_EASE }}
-          className="fixed inset-0 z-50 flex flex-col bg-black/95 text-white"
+          style={{
+            backgroundColor: `rgba(0, 0, 0, ${(0.95 * backdropAlpha).toFixed(3)})`,
+          }}
+          className="fixed inset-0 z-50 flex flex-col overscroll-none text-white"
         >
           {/* Top Glass Toolbar */}
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-black/45 px-3 py-3 backdrop-blur-xl sm:px-5">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Tutup"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20"
-              >
-                <X className="h-5 w-5" strokeWidth={1.75} />
-              </button>
+          <div className="relative z-40 border-b border-white/10 bg-black/50 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
+            <div className="flex items-center justify-between gap-1.5 px-2.5 py-2.5 sm:gap-2 sm:px-5 sm:py-3">
+              <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
+                <button
+                  type="button"
+                  onClick={requestClose}
+                  aria-label="Tutup"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 sm:h-10 sm:w-10"
+                >
+                  <X className="h-5 w-5" strokeWidth={1.75} />
+                </button>
 
-              {renaming ? (
-                <div className="flex min-w-0 max-w-md flex-1 items-center gap-1.5">
-                  <input
-                    type="text"
-                    autoFocus
-                    value={draftName}
-                    onChange={(e) => setDraftName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void handleRenameSubmit();
-                      }
-                    }}
-                    className="h-9 min-w-0 flex-1 rounded-xl border border-white/25 bg-white/10 px-3 text-sm text-white outline-none focus:border-[var(--accent)]"
-                  />
-                  <button
-                    type="button"
-                    disabled={isRenaming}
-                    onClick={() => void handleRenameSubmit()}
-                    aria-label="Simpan nama"
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-white"
-                  >
-                    <Check className="h-4 w-4" strokeWidth={2} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDraftName(activeFile.name);
-                      setRenaming(false);
-                    }}
-                    aria-label="Batal ubah nama"
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white/80 hover:bg-white/20"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-              ) : (
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-sm font-semibold">{activeFile.name}</span>
-                    {canWrite && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDraftName(activeFile.name);
-                          setRenaming(true);
+                {renaming ? (
+                  <div className="flex min-w-0 max-w-md flex-1 items-center gap-1.5">
+                    <div className="flex h-9 min-w-0 flex-1 items-center overflow-hidden rounded-xl border border-white/25 bg-white/10 transition-colors focus-within:border-[var(--accent)]">
+                      <input
+                        ref={renameInputRef}
+                        type="text"
+                        autoFocus
+                        value={draftStem}
+                        onChange={(e) => setDraftStem(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleRenameSubmit();
+                          } else if (e.key === "Escape") {
+                            e.stopPropagation();
+                            setDraftStem(activeStem);
+                            setRenaming(false);
+                          }
                         }}
-                        title="Ubah nama file"
-                        className="rounded-lg p-1 text-white/60 transition-colors hover:bg-white/10 hover:text-white"
-                      >
-                        <PencilLine className="h-3.5 w-3.5" strokeWidth={1.6} />
-                      </button>
-                    )}
+                        className="h-full min-w-0 flex-1 bg-transparent px-3 text-sm text-white outline-none"
+                      />
+                      {activeExt && (
+                        <span
+                          aria-label="Ekstensi file terkunci"
+                          title="Ekstensi file dikunci"
+                          className="flex h-full shrink-0 select-none items-center border-l border-white/15 bg-white/10 px-2.5 font-mono text-xs font-medium text-white/75"
+                        >
+                          {activeExt}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRenaming}
+                      onClick={() => void handleRenameSubmit()}
+                      aria-label="Simpan nama"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-white disabled:opacity-50"
+                    >
+                      <Check className="h-4 w-4" strokeWidth={2} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftStem(activeStem);
+                        setRenaming(false);
+                      }}
+                      aria-label="Batal ubah nama"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white/80 hover:bg-white/20"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
                   </div>
-                  <div className="text-xs tabular-nums text-white/65">
-                    {formatBytes(activeFile.sizeBytes)} •{" "}
-                    {formatShortDate(activeFile.takenAt ?? activeFile.createdAt)}
+                ) : (
+                  <div className="min-w-0 flex-1 overflow-hidden">
+                    <div className="flex min-w-0 items-center gap-1">
+                      <span className="min-w-0 truncate whitespace-nowrap text-sm font-semibold">
+                        {activeFile.name}
+                      </span>
+                      {canWrite && (
+                        <button
+                          type="button"
+                          onClick={startRename}
+                          title="Ubah nama file"
+                          aria-label="Ubah nama file"
+                          className="shrink-0 rounded-lg p-1 text-white/60 transition-colors hover:bg-white/10 hover:text-white"
+                        >
+                          <PencilLine className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="truncate whitespace-nowrap text-xs tabular-nums text-white/65">
+                      {formatBytes(activeFile.sizeBytes)} •{" "}
+                      {formatShortDate(activeFile.takenAt ?? activeFile.createdAt)}
+                    </div>
                   </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
 
-            <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setInfoOpen((v) => !v)}
-                aria-label="Info detail"
-                title="Info detail"
-                className={`flex h-10 w-10 items-center justify-center rounded-full transition-colors ${
-                  infoOpen
-                    ? "bg-[var(--accent)] text-white"
-                    : "bg-white/10 text-white hover:bg-white/20"
-                }`}
-              >
-                <Info className="h-[18px] w-[18px]" strokeWidth={1.75} />
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+                {isImage && canLoadOriginal && (
+                  originalUrl ? (
+                    <span
+                      title={`Resolusi asli${
+                        activeFile.width && activeFile.height
+                          ? ` (${activeFile.width} × ${activeFile.height} px)`
+                          : ""
+                      }`}
+                      className="hidden h-7 select-none items-center rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2.5 text-[11px] font-semibold tracking-wide text-emerald-300 sm:inline-flex"
+                    >
+                      HD
+                    </span>
+                  ) : shouldLoadOriginal && originalStatus === "loading" ? (
+                    <span
+                      title="Memuat resolusi asli..."
+                      className="hidden h-7 select-none items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-2.5 text-[11px] font-medium text-white/75 sm:inline-flex"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin" strokeWidth={2} />
+                      <span>Memuat HD</span>
+                    </span>
+                  ) : null
+                )}
 
-              {activeFile.mediaKind === "image" && (
+                {isImage && (
+                  <div className="hidden items-center rounded-full border border-white/10 bg-white/10 p-0.5 sm:inline-flex">
+                    <button
+                      type="button"
+                      onClick={() => zoomByFactor(1 / BUTTON_ZOOM_FACTOR, true)}
+                      disabled={zoom <= MIN_ZOOM}
+                      aria-label="Perkecil"
+                      title="Perkecil (-)"
+                      className="flex h-9 w-9 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15 disabled:opacity-35 disabled:hover:bg-transparent"
+                    >
+                      <ZoomOut className="h-4 w-4" strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => resetZoomAndPan(true)}
+                      aria-label="Reset zoom"
+                      title="Klik untuk reset ke 100%"
+                      className={`h-9 min-w-[3.75rem] rounded-full px-2 text-xs font-semibold tabular-nums transition-colors ${
+                        zoom > MIN_ZOOM
+                          ? "text-white hover:bg-white/15"
+                          : "text-white/75 hover:bg-white/10"
+                      }`}
+                    >
+                      {zoomPercent}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => zoomByFactor(BUTTON_ZOOM_FACTOR, true)}
+                      disabled={zoom >= MAX_ZOOM}
+                      aria-label="Perbesar"
+                      title="Perbesar (+)"
+                      className="flex h-9 w-9 items-center justify-center rounded-full text-white transition-colors hover:bg-white/15 disabled:opacity-35 disabled:hover:bg-transparent"
+                    >
+                      <ZoomIn className="h-4 w-4" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setZoomed((z) => !z)}
-                  aria-label="Perbesar"
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 transition-colors hover:bg-white/20"
+                  onClick={toggleInfoOpen}
+                  aria-label="Info detail"
+                  aria-pressed={infoOpen || infoPinned}
+                  title={
+                    infoPinned
+                      ? "Lepas sematan & tutup info (I)"
+                      : infoOpen
+                        ? "Tutup info detail (I)"
+                        : "Buka info detail (I)"
+                  }
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors sm:h-10 sm:w-10 ${
+                    infoOpen || infoPinned
+                      ? "bg-[var(--accent)] text-white"
+                      : infoVisible
+                        ? "bg-white/25 text-white"
+                        : "bg-white/10 text-white hover:bg-white/20"
+                  }`}
                 >
-                  {zoomed ? (
-                    <ZoomOut className="h-[18px] w-[18px]" strokeWidth={1.75} />
-                  ) : (
-                    <ZoomIn className="h-[18px] w-[18px]" strokeWidth={1.75} />
-                  )}
+                  <Info className="h-[18px] w-[18px]" strokeWidth={1.75} />
                 </button>
-              )}
 
-              {canDelete && (
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={() => onDelete(activeFile)}
+                    aria-label="Hapus"
+                    className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-red-300 transition-colors hover:bg-red-500/30 sm:h-10 sm:w-10"
+                  >
+                    <Trash2 className="h-[18px] w-[18px]" strokeWidth={1.75} />
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => onDelete(activeFile)}
-                  aria-label="Hapus"
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-red-300 transition-colors hover:bg-red-500/30"
+                  onClick={() => onDownload(activeFile)}
+                  aria-label="Unduh HD"
+                  className="inline-flex h-9 w-9 items-center justify-center gap-2 rounded-full bg-[var(--accent)] text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97] sm:h-10 sm:w-auto sm:px-4"
                 >
-                  <Trash2 className="h-[18px] w-[18px]" strokeWidth={1.75} />
+                  <Download className="h-4 w-4" strokeWidth={1.75} />
+                  <span className="hidden sm:inline">Unduh HD</span>
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => onDownload(activeFile)}
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-[var(--accent)] px-4 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
-              >
-                <Download className="h-4 w-4" strokeWidth={1.75} />
-                <span className="hidden sm:inline">Unduh HD</span>
-              </button>
+              </div>
             </div>
           </div>
 
-          {/* Stage + Optional Info Drawer */}
+          {/* Stage + Hover/Open/Pinned Info Drawer */}
           <div className="relative flex flex-1 overflow-hidden">
             <div
-              className="relative flex flex-1 items-center justify-center overflow-hidden p-2 sm:p-6"
-              onTouchStart={(e) => {
-                if (e.touches.length === 1) {
-                  touchStartRef.current = {
-                    x: e.touches[0].clientX,
-                    y: e.touches[0].clientY,
-                  };
-                }
-              }}
-              onTouchEnd={(e) => {
-                if (!touchStartRef.current || e.changedTouches.length === 0) return;
-                const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
-                const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
-                touchStartRef.current = null;
-                if (Math.abs(dy) > 90 && Math.abs(dy) > Math.abs(dx)) {
-                  onClose();
-                  return;
-                }
-                if (dx > 60 && hasPrev) onSelectId(files[index - 1].id);
-                if (dx < -60 && hasNext) onSelectId(files[index + 1].id);
-              }}
+              ref={stageRef}
+              onClick={handleStageBackdropClick}
+              className="relative flex flex-1 items-center justify-center overflow-hidden p-2 touch-none sm:p-6"
             >
               {hasPrev && (
                 <button
                   type="button"
-                  onClick={() => onSelectId(files[index - 1].id)}
+                  onClick={navigatePrev}
                   aria-label="Sebelumnya"
-                  className="absolute left-3 z-20 flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition-colors hover:bg-black/75"
+                  className="absolute left-3 z-20 hidden h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition-colors hover:bg-black/75 sm:flex"
                 >
                   <ChevronLeft className="h-5 w-5" strokeWidth={1.75} />
                 </button>
@@ -316,149 +1349,290 @@ export function Lightbox({
               {hasNext && (
                 <button
                   type="button"
-                  onClick={() => onSelectId(files[index + 1].id)}
+                  onClick={navigateNext}
                   aria-label="Berikutnya"
-                  className="absolute right-3 z-20 flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition-colors hover:bg-black/75"
+                  className="absolute right-3 z-20 hidden h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition-all hover:bg-black/75 sm:right-5 sm:flex"
                 >
                   <ChevronRight className="h-5 w-5" strokeWidth={1.75} />
                 </button>
               )}
 
-              {activeFile.mediaKind === "image" ? (
+              <AnimatePresence mode="popLayout" custom={slideDirection} initial={false}>
                 <motion.div
                   key={activeFile.id}
-                  initial={{ opacity: 0, scale: 0.98 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ duration: 0.2, ease: IOS_EASE }}
-                  className={`relative flex max-h-full max-w-full items-center justify-center ${
-                    zoomed ? "cursor-zoom-out overflow-auto" : "cursor-zoom-in"
-                  }`}
-                  onClick={() => setZoomed((z) => !z)}
+                  custom={slideDirection}
+                  variants={SLIDE_VARIANTS}
+                  initial="enter"
+                  animate="center"
+                  exit="exit"
+                  transition={{
+                    x: { type: "spring", stiffness: 420, damping: 36, mass: 0.8 },
+                    opacity: { duration: 0.18, ease: IOS_EASE },
+                  }}
+                  className="relative flex h-full w-full items-center justify-center"
                 >
-                  {!displayUrl ? (
-                    <ThumbHashCanvas
-                      hash={activeFile.thumbhash}
-                      className="max-h-[82vh] max-w-[92vw] rounded-xl object-contain"
-                    />
-                  ) : (
-                    <img
-                      src={displayUrl}
-                      alt={activeFile.name}
-                      decoding="sync"
-                      className={`rounded-xl object-contain transition-transform duration-200 ${
-                        zoomed ? "max-h-none max-w-none scale-150" : "max-h-[82vh] max-w-[92vw]"
-                      }`}
-                    />
-                  )}
-                </motion.div>
-              ) : activeFile.mediaKind === "video" ? (
-                <video
-                  key={activeFile.id}
-                  src={buildMediaUrl(activeFile.id, "download", { inline: true })}
-                  controls
-                  autoPlay
-                  playsInline
-                  className="max-h-[82vh] max-w-[94vw] rounded-xl bg-black"
-                />
-              ) : (
-                <div className="flex flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl">
-                  <FileText className="h-12 w-12 text-[var(--accent)]" strokeWidth={1.5} />
-                  <div>
-                    <p className="text-base font-semibold">{activeFile.name}</p>
-                    <p className="mt-1 text-sm tabular-nums text-white/70">
-                      {formatBytes(activeFile.sizeBytes)}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onDownload(activeFile)}
-                    className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white"
+                  <div
+                    style={{
+                      transform:
+                        swipeOffset.x !== 0 || swipeOffset.y !== 0
+                          ? `translate3d(${swipeOffset.x}px, ${swipeOffset.y}px, 0)`
+                          : undefined,
+                      transition: isSwipeDragging
+                        ? "none"
+                        : "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
+                    }}
+                    className="relative flex h-full w-full items-center justify-center"
                   >
-                    <Download className="h-4 w-4" />
-                    <span>Unduh file</span>
-                  </button>
-                </div>
-              )}
+                    {activeFile.mediaKind === "image" ? (
+                      <div
+                        onDoubleClick={handleImageDoubleClick}
+                        onPointerDown={handlePointerDown}
+                        onPointerMove={handlePointerMove}
+                        onPointerUp={handlePointerEnd}
+                        onPointerCancel={handlePointerEnd}
+                        className={`relative flex h-full w-full select-none items-center justify-center touch-none ${
+                          zoom > MIN_ZOOM
+                            ? isDragging
+                              ? "cursor-grabbing"
+                              : "cursor-grab"
+                            : "cursor-default"
+                        }`}
+                      >
+                        {!displayUrl ? (
+                          <div data-lightbox-media="true" className="inline-flex">
+                            <ThumbHashCanvas
+                              hash={activeFile.thumbhash}
+                              className="max-h-[82vh] max-w-[92vw] rounded-xl object-contain"
+                            />
+                          </div>
+                        ) : (
+                          <img
+                            data-lightbox-media="true"
+                            src={displayUrl}
+                            alt={activeFile.name}
+                            decoding="sync"
+                            draggable={false}
+                            onLoad={(e) => {
+                              const nw = e.currentTarget.naturalWidth;
+                              const nh = e.currentTarget.naturalHeight;
+                              if (nw > 0 && nh > 0) {
+                                setImgNatural((prev) =>
+                                  prev &&
+                                  prev.fileId === activeFile.id &&
+                                  prev.width === nw &&
+                                  prev.height === nh
+                                    ? prev
+                                    : { fileId: activeFile.id, width: nw, height: nh }
+                                );
+                              }
+                            }}
+                            style={imgStyle}
+                            className={`${
+                              hasMeasuredBase
+                                ? "select-none rounded-xl object-contain"
+                                : "max-h-[82vh] max-w-[92vw] select-none rounded-xl object-contain"
+                            } ${zoom <= MIN_ZOOM ? "cursor-zoom-in" : ""}`}
+                          />
+                        )}
+                      </div>
+                    ) : activeFile.mediaKind === "video" ? (
+                      videoMode === "unsupported" ? (
+                        <div
+                          data-lightbox-media="true"
+                          className="flex max-w-sm flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl"
+                        >
+                          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-[var(--accent)]">
+                            <Film className="h-7 w-7" strokeWidth={1.6} />
+                          </div>
+                          <div>
+                            <p className="text-base font-semibold text-white">
+                              Format video ini belum didukung pemutar bawaan
+                            </p>
+                            <p className="mt-1.5 text-xs tabular-nums text-white/65">
+                              {activeFile.name} • {formatBytes(activeFile.sizeBytes)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onDownload(activeFile)}
+                            className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
+                          >
+                            <Download className="h-4 w-4" strokeWidth={1.75} />
+                            <span>Unduh HD</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div
+                          data-lightbox-media="true"
+                          className="relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center"
+                        >
+                          <video
+                            ref={videoElRef}
+                            key={`${activeFile.id}:${videoMode}`}
+                            src={
+                              videoMode === "stream"
+                                ? buildMediaUrl(activeFile.id, "stream")
+                                : buildMediaUrl(activeFile.id, "download", { inline: true })
+                            }
+                            controls
+                            autoPlay
+                            playsInline
+                            onLoadedMetadata={(e) => {
+                              if (videoMode === "original") {
+                                scheduleBlankVideoCheck(activeFile.id, e.currentTarget);
+                              }
+                            }}
+                            onLoadedData={(e) => {
+                              if (videoMode === "original") {
+                                scheduleBlankVideoCheck(activeFile.id, e.currentTarget);
+                              }
+                            }}
+                            onPlaying={(e) => {
+                              if (videoMode === "original") {
+                                scheduleBlankVideoCheck(activeFile.id, e.currentTarget);
+                              }
+                            }}
+                            onCanPlay={() => {
+                              if (videoMode === "stream") {
+                                setVideoState((prev) =>
+                                  prev && prev.fileId === activeFile.id
+                                    ? { ...prev, transcoding: false }
+                                    : prev
+                                );
+                              }
+                            }}
+                            onError={() => {
+                              clearVideoCheckTimer();
+                              if (videoMode === "original") {
+                                triggerStreamFallback(activeFile.id);
+                              } else if (videoMode === "stream") {
+                                setVideoState({
+                                  fileId: activeFile.id,
+                                  mode: "unsupported",
+                                  transcoding: false,
+                                });
+                              }
+                            }}
+                            className="max-h-[82vh] max-w-[94vw] rounded-xl bg-black"
+                          />
+                          {videoMode === "stream" && videoTranscoding && (
+                            <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/45">
+                              <div className="inline-flex items-center gap-2.5 rounded-full border border-white/15 bg-black/75 px-4 py-2.5 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
+                                <Loader2
+                                  className="h-4 w-4 animate-spin text-[var(--accent)]"
+                                  strokeWidth={2}
+                                />
+                                <span>Mengonversi format video agar kompatibel...</span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      <div
+                        data-lightbox-media="true"
+                        className="flex flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl"
+                      >
+                        <FileText
+                          className="h-12 w-12 text-[var(--accent)]"
+                          strokeWidth={1.5}
+                        />
+                        <div>
+                          <p className="text-base font-semibold">{activeFile.name}</p>
+                          <p className="mt-1 text-sm tabular-nums text-white/70">
+                            {formatBytes(activeFile.sizeBytes)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onDownload(activeFile)}
+                          className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white"
+                        >
+                          <Download className="h-4 w-4" />
+                          <span>Unduh file</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </motion.div>
+              </AnimatePresence>
             </div>
 
-            {/* Info Metadata Drawer */}
+            {/* Info Metadata Sheet (Mobile Bottom Overlay / Desktop Right Panel) */}
             <AnimatePresence>
-              {infoOpen && (
-                <motion.aside
-                  initial={{ x: 24, opacity: 0 }}
-                  animate={{ x: 0, opacity: 1 }}
-                  exit={{ x: 24, opacity: 0 }}
-                  transition={{ duration: 0.2, ease: IOS_EASE }}
-                  className="absolute inset-y-0 right-0 z-30 w-76 border-l border-white/10 bg-zinc-900/88 p-5 backdrop-blur-2xl sm:static"
-                >
-                  <div className="mb-4 flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-white">Informasi file</h3>
-                    <button
-                      type="button"
-                      onClick={() => setInfoOpen(false)}
-                      className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white/75 hover:text-white"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
+              {infoVisible && (
+                <>
+                  <motion.div
+                    aria-hidden="true"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.16 }}
+                    onClick={closeInfoPanel}
+                    className="fixed inset-0 z-20 bg-black/45 sm:hidden"
+                  />
+                  <motion.aside
+                    aria-label="Informasi file"
+                    initial={{ y: 24, opacity: 0 }}
+                    animate={{ y: 0, opacity: 1 }}
+                    exit={{ y: 24, opacity: 0 }}
+                    transition={{ duration: 0.2, ease: IOS_EASE }}
+                    className="fixed inset-x-0 bottom-0 z-30 flex max-h-[72vh] shrink-0 flex-col overflow-y-auto rounded-t-3xl border-t border-white/10 bg-zinc-950/95 p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl backdrop-blur-2xl sm:static sm:inset-auto sm:max-h-none sm:w-80 sm:rounded-none sm:border-l sm:border-t-0 sm:pb-5"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className="mx-auto mb-3 h-1 w-10 shrink-0 rounded-full bg-white/25 sm:hidden"
+                    />
+                    <div className="mb-4 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-semibold text-white">Informasi file</h3>
+                        {infoPinned && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)]/20 px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                            <Pin className="h-2.5 w-2.5" />
+                            Disematkan
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setInfoPinned((prev) => {
+                              const next = !prev;
+                              if (!next) {
+                                setInfoOpen(false);
+                              }
+                              return next;
+                            })
+                          }
+                          title={infoPinned ? "Lepas sematan" : "Sematkan panel"}
+                          aria-label={infoPinned ? "Lepas sematan info" : "Sematkan panel info"}
+                          className={`hidden h-7 w-7 items-center justify-center rounded-full transition-colors sm:flex ${
+                            infoPinned
+                              ? "bg-[var(--accent)] text-white"
+                              : "bg-white/10 text-white/70 hover:text-white"
+                          }`}
+                        >
+                          <Pin className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={closeInfoPanel}
+                          aria-label="Tutup informasi file"
+                          className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white/75 transition-colors hover:text-white"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
 
-                  <dl className="space-y-3 text-xs">
-                    <div>
-                      <dt className="text-white/50">Nama</dt>
-                      <dd className="mt-0.5 break-all font-medium text-white">
-                        {activeFile.name}
-                      </dd>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <dt className="text-white/50">Jenis</dt>
-                        <dd className="mt-0.5 font-medium text-white">{mediaKindLabel}</dd>
-                      </div>
-                      <div>
-                        <dt className="text-white/50">Ukuran</dt>
-                        <dd className="mt-0.5 font-medium tabular-nums text-white">
-                          {formatBytes(activeFile.sizeBytes)}
-                        </dd>
-                      </div>
-                    </div>
-                    {activeFile.width && activeFile.height && (
-                      <div>
-                        <dt className="text-white/50">Resolusi</dt>
-                        <dd className="mt-0.5 font-medium tabular-nums text-white">
-                          {activeFile.width} × {activeFile.height} px
-                        </dd>
-                      </div>
-                    )}
-                    <div>
-                      <dt className="text-white/50">Format MIME</dt>
-                      <dd className="mt-0.5 font-mono text-[11px] text-white/85">
-                        {activeFile.mimeType}
-                      </dd>
-                    </div>
-                    {!activeFile.folderId && (
-                      <div>
-                        <dt className="text-white/50">Visibilitas</dt>
-                        <dd className="mt-0.5 font-medium text-white">
-                          {activeFile.visibility === "public" ? "Publik" : "Pribadi"}
-                        </dd>
-                      </div>
-                    )}
-                    {activeFile.takenAt && (
-                      <div>
-                        <dt className="text-white/50">Tanggal diambil</dt>
-                        <dd className="mt-0.5 font-medium tabular-nums text-white">
-                          {formatShortDate(activeFile.takenAt)}
-                        </dd>
-                      </div>
-                    )}
-                    <div>
-                      <dt className="text-white/50">Diunggah</dt>
-                      <dd className="mt-0.5 font-medium tabular-nums text-white">
-                        {formatShortDate(activeFile.createdAt)}
-                      </dd>
-                    </div>
-                  </dl>
-                </motion.aside>
+                    <FileMetadataList
+                      file={activeFile}
+                      effectiveLastSeenAt={effectiveLastSeenAt}
+                      variant="dark"
+                    />
+                  </motion.aside>
+                </>
               )}
             </AnimatePresence>
           </div>

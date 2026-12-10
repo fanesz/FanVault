@@ -1,8 +1,115 @@
 import { create } from "zustand";
 import { getApiErrorMessage } from "@stores/shared";
 import { seedFromUploadedFile } from "./mediaCache";
-import { vaultService } from "./vault.service";
-import type { ItemVisibility } from "./vault.types";
+import { isMobileUploadProfile, vaultService } from "./vault.service";
+import type { ItemVisibility, MediaKind } from "./vault.types";
+
+const MAX_INLINE_PREVIEW_BYTES = 12 * 1024 * 1024; // 12 MB
+
+const IMAGE_EXTENSIONS = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".avif",
+  ".bmp",
+  ".svg",
+  ".heic",
+  ".heif",
+  ".tif",
+  ".tiff",
+  ".dng",
+]);
+
+const VIDEO_EXTENSIONS = new Set([
+  ".mp4",
+  ".mov",
+  ".m4v",
+  ".webm",
+  ".mkv",
+  ".avi",
+  ".3gp",
+  ".wmv",
+  ".flv",
+  ".mts",
+  ".m2ts",
+]);
+
+const DOCUMENT_EXTENSIONS = new Set([
+  ".pdf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".txt",
+  ".md",
+  ".csv",
+  ".rtf",
+  ".odt",
+  ".ods",
+  ".odp",
+]);
+
+function classifyUploadMediaKind(file: File): MediaKind {
+  const mime = (file.type || "").split(";")[0].trim().toLowerCase();
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (
+    mime === "application/pdf" ||
+    mime.startsWith("text/") ||
+    mime.includes("word") ||
+    mime.includes("excel") ||
+    mime.includes("spreadsheet") ||
+    mime.includes("powerpoint") ||
+    mime.includes("presentation") ||
+    mime.includes("opendocument") ||
+    mime === "application/rtf"
+  ) {
+    return "document";
+  }
+
+  const lowerName = file.name.trim().toLowerCase();
+  const dotIdx = lowerName.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < lowerName.length - 1) {
+    const ext = lowerName.slice(dotIdx);
+    if (IMAGE_EXTENSIONS.has(ext)) return "image";
+    if (VIDEO_EXTENSIONS.has(ext)) return "video";
+    if (DOCUMENT_EXTENSIONS.has(ext)) return "document";
+  }
+
+  return "other";
+}
+
+function createTaskPreviewUrl(file: File, mediaKind: MediaKind): string | undefined {
+  if (
+    mediaKind !== "image" ||
+    file.size <= 0 ||
+    file.size > MAX_INLINE_PREVIEW_BYTES ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return undefined;
+  }
+  try {
+    return URL.createObjectURL(file);
+  } catch {
+    return undefined;
+  }
+}
+
+function revokePreviewUrl(url?: string): void {
+  if (!url || typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") {
+    return;
+  }
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // Ignore already-revoked object URLs
+  }
+}
 
 export interface UploadTaskItem {
   id: string;
@@ -11,6 +118,8 @@ export interface UploadTaskItem {
   visibility: ItemVisibility;
   name: string;
   size: number;
+  mediaKind: MediaKind;
+  previewUrl?: string;
   progress: number;
   status: "queued" | "uploading" | "done" | "error";
   error?: string;
@@ -41,7 +150,8 @@ async function processTasks(
   if (targetTasks.length === 0) return;
 
   let cursor = 0;
-  const concurrency = Math.min(3, targetTasks.length);
+  // Mobile WebViews: one file at a time to avoid renderer OOM crashes on video uploads
+  const concurrency = Math.min(isMobileUploadProfile() ? 1 : 3, targetTasks.length);
 
   const runWorker = async () => {
     while (true) {
@@ -74,11 +184,27 @@ async function processTasks(
           seedFromUploadedFile(uploaded.id, task.file);
         }
 
+        const finishedPreviewUrl = get().tasks.find((t) => t.id === task.id)?.previewUrl;
         set((state) => ({
           tasks: state.tasks.map((t) =>
             t.id === task.id ? { ...t, status: "done", progress: 100 } : t
           ),
         }));
+        if (finishedPreviewUrl) {
+          window.setTimeout(() => {
+            const currentTask = get().tasks.find((t) => t.id === task.id);
+            if (currentTask && currentTask.previewUrl === finishedPreviewUrl) {
+              set((state) => ({
+                tasks: state.tasks.map((t) =>
+                  t.id === task.id && t.previewUrl === finishedPreviewUrl
+                    ? { ...t, previewUrl: undefined }
+                    : t
+                ),
+              }));
+              revokePreviewUrl(finishedPreviewUrl);
+            }
+          }, 600);
+        }
         onAnyFinished?.();
       } catch (err) {
         set((state) => ({
@@ -106,6 +232,9 @@ async function processTasks(
     window.setTimeout(() => {
       const current = get().tasks;
       if (current.length > 0 && current.every((t) => t.status === "done")) {
+        for (const t of current) {
+          revokePreviewUrl(t.previewUrl);
+        }
         set(() => ({ tasks: [], isExpanded: false }));
       }
     }, 2600);
@@ -119,24 +248,39 @@ export const useUploadQueueStore = create<UploadQueueState>((set, get) => ({
   setExpanded: (isExpanded) => set({ isExpanded }),
 
   clearCompleted: () =>
-    set((state) => ({
-      tasks: state.tasks.filter((t) => t.status === "queued" || t.status === "uploading"),
-      isExpanded: false,
-    })),
+    set((state) => {
+      const remaining: UploadTaskItem[] = [];
+      for (const task of state.tasks) {
+        if (task.status === "queued" || task.status === "uploading") {
+          remaining.push(task);
+        } else {
+          revokePreviewUrl(task.previewUrl);
+        }
+      }
+      return {
+        tasks: remaining,
+        isExpanded: false,
+      };
+    }),
 
   enqueueFiles: async (files, folderId, visibility, onAnyFinished) => {
     if (files.length === 0) return;
 
-    const newTasks: UploadTaskItem[] = files.map((file) => ({
-      id: `up_${Date.now()}_${++uidCounter}`,
-      file,
-      folderId,
-      visibility,
-      name: file.name,
-      size: file.size,
-      progress: 0,
-      status: "queued",
-    }));
+    const newTasks: UploadTaskItem[] = files.map((file) => {
+      const mediaKind = classifyUploadMediaKind(file);
+      return {
+        id: `up_${Date.now()}_${++uidCounter}`,
+        file,
+        folderId,
+        visibility,
+        name: file.name,
+        size: file.size,
+        mediaKind,
+        previewUrl: createTaskPreviewUrl(file, mediaKind),
+        progress: 0,
+        status: "queued",
+      };
+    });
 
     set((state) => ({
       tasks: [...state.tasks, ...newTasks],

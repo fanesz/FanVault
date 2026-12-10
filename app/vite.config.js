@@ -40,6 +40,7 @@ import { defineConfig } from "vite";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 var host = process.env.TAURI_DEV_HOST;
+var disableHmr = process.env.VITE_DISABLE_HMR === "1";
 var dirname = path.dirname(fileURLToPath(import.meta.url));
 // https://vite.dev/config/
 export default defineConfig(function () { return __awaiter(void 0, void 0, void 0, function () {
@@ -69,13 +70,15 @@ export default defineConfig(function () { return __awaiter(void 0, void 0, void 
                     port: 1420,
                     strictPort: true,
                     host: host || false,
-                    hmr: host
-                        ? {
-                            protocol: "ws",
-                            host: host,
-                            port: 1421,
-                        }
-                        : undefined,
+                    hmr: disableHmr
+                        ? false
+                        : host
+                            ? {
+                                protocol: "ws",
+                                host: host,
+                                port: 1421,
+                            }
+                            : undefined,
                     watch: {
                         // 3. tell Vite to ignore watching `src-tauri`
                         ignored: ["**/src-tauri/**"],

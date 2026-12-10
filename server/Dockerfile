@@ -1,5 +1,5 @@
 # Stage 1: Build binary Rust
-FROM rust:1.83-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
 COPY migrations ./migrations
@@ -18,11 +18,11 @@ WORKDIR /app
 COPY --from=builder /app/target/release/fanvault-server /usr/local/bin/fanvault-server
 
 ENV HOST=0.0.0.0
-ENV PORT=3000
+ENV PORT=7103
 ENV STORAGE_DIR=/data/storage
 ENV DATABASE_URL=sqlite:///data/storage/fanvault.db
 
-EXPOSE 3000
+EXPOSE 7103
 VOLUME ["/data/storage"]
 
 CMD ["fanvault-server"]

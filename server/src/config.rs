@@ -23,7 +23,7 @@ impl AppConfig {
         let port = std::env::var("PORT")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(3000);
+            .unwrap_or(7103);
         let storage_dir = PathBuf::from(
             std::env::var("STORAGE_DIR").unwrap_or_else(|_| "./storage".to_string()),
         );

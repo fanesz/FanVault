@@ -22,6 +22,7 @@ import {
   useRestoreTrashMutation,
 } from "@stores/index";
 import { formatBytes, formatShortDate } from "@utils/format";
+import { motion } from "motion/react";
 
 function remainingDays(expiresAt: number): number {
   const diff = expiresAt - Date.now();
@@ -150,7 +151,12 @@ export default function TrashPage() {
 
   return (
     <AppShell activeNav="trash" headerContent={headerContent}>
-      <div className="mx-auto max-w-4xl space-y-5">
+      <motion.div
+        initial={{ opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+        className="mx-auto max-w-4xl space-y-5"
+      >
         {error && (
           <div className="rounded-2xl border border-[var(--danger)]/30 bg-[var(--danger-soft)] p-4 text-sm font-medium text-[var(--danger)]">
             {getApiErrorMessage(error, "Gagal memuat kotak sampah")}
@@ -393,7 +399,7 @@ export default function TrashPage() {
             })}
           </div>
         )}
-      </div>
+      </motion.div>
     </AppShell>
   );
 }

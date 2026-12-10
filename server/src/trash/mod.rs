@@ -4,7 +4,7 @@ use crate::error::{ApiResponse, ApiResult, AppError};
 use crate::media::storage_paths::{original_path, remove_file_variants, thumb_path};
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub const TRASH_RETENTION_DAYS: i64 = 30;
 const TRASH_RETENTION_MS: i64 = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
@@ -88,7 +88,87 @@ pub struct StorageStatsDto {
     pub other_count: i64,
     pub trash_bytes: i64,
     pub trash_count: i64,
+    pub disk_total_bytes: u64,
+    pub disk_free_bytes: u64,
+    pub disk_used_bytes: u64,
 }
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct AdminFileInsightDto {
+    pub id: String,
+    pub folder_id: Option<String>,
+    pub folder_name: Option<String>,
+    pub owner_id: String,
+    pub owner_name: String,
+    pub name: String,
+    pub mime_type: String,
+    pub media_kind: String,
+    pub visibility: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub thumb_status: String,
+    pub thumbhash: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_seen_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DuplicateGroupDto {
+    pub sha256: String,
+    pub size_bytes: i64,
+    pub wasted_bytes: i64,
+    pub count: usize,
+    pub files: Vec<AdminFileInsightDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DuplicatesResponse {
+    pub groups: Vec<DuplicateGroupDto>,
+    pub total_groups: usize,
+    pub total_duplicate_files: usize,
+    pub total_wasted_bytes: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminInsightsQuery {
+    pub mode: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminInsightsResponse {
+    pub mode: String,
+    pub files: Vec<AdminFileInsightDto>,
+    pub total_bytes: i64,
+}
+
+const ADMIN_FILE_INSIGHT_SELECT_SQL: &str = r#"
+SELECT
+    fl.id,
+    fl.folder_id,
+    fo.name AS folder_name,
+    fl.owner_id,
+    COALESCE(u.display_name, '') AS owner_name,
+    fl.name,
+    fl.mime_type,
+    fl.media_kind,
+    fl.visibility,
+    fl.size_bytes,
+    fl.sha256,
+    fl.thumb_status,
+    fl.thumbhash,
+    fl.width,
+    fl.height,
+    fl.created_at,
+    fl.updated_at,
+    fl.last_seen_at
+FROM files fl
+JOIN users u ON u.id = fl.owner_id
+LEFT JOIN folders fo ON fo.id = fl.folder_id AND fo.deleted_at IS NULL
+"#;
 
 pub fn trash_router() -> Router<AppState> {
     Router::new()
@@ -454,6 +534,78 @@ async fn serve_trash_thumb(
     Err(AppError::NotFound("Thumbnail tidak tersedia".to_string()))
 }
 
+fn strip_windows_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return std::path::PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return std::path::PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+pub fn query_disk_space(path: &std::path::Path) -> (u64, u64, u64) {
+    let try_stat = |p: &std::path::Path| -> std::io::Result<(u64, u64, u64)> {
+        let fs = fs4::statvfs(p)?;
+        let total = fs.total_space();
+        let free = fs.available_space();
+        let used = total.saturating_sub(free);
+        Ok((total, free, used))
+    };
+
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // Prefer canonicalized path (resolves `.` / `..`, forward slashes, and mount/junction targets)
+    // with Windows verbatim `\\?\` prefix stripped for maximum Win32 API compatibility.
+    if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+        let normalized = strip_windows_verbatim_prefix(&canonical);
+        if let Ok(stats) = try_stat(&normalized) {
+            if stats.0 > 0 {
+                return stats;
+            }
+        }
+        if normalized != canonical {
+            if let Ok(stats) = try_stat(&canonical) {
+                if stats.0 > 0 {
+                    return stats;
+                }
+            }
+        }
+    }
+
+    match try_stat(&resolved) {
+        Ok(stats) if stats.0 > 0 => stats,
+        Ok(stats) => {
+            tracing::warn!(
+                path = %path.display(),
+                resolved = %resolved.display(),
+                "Disk space query returned zero total bytes"
+            );
+            stats
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                resolved = %resolved.display(),
+                error = %err,
+                "Failed to query disk space for storage directory"
+            );
+            (0, 0, 0)
+        }
+    }
+}
+
 pub async fn get_storage_stats(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -469,6 +621,12 @@ pub async fn get_storage_stats(
             .fetch_one(&state.db)
             .await?;
 
+    let storage_dir = state.config.storage_dir.clone();
+    let (disk_total_bytes, disk_free_bytes, disk_used_bytes) =
+        tokio::task::spawn_blocking(move || query_disk_space(&storage_dir))
+            .await
+            .unwrap_or((0, 0, 0));
+
     let mut stats = StorageStatsDto {
         total_bytes: 0,
         total_files: 0,
@@ -483,6 +641,9 @@ pub async fn get_storage_stats(
         other_count: 0,
         trash_bytes: 0,
         trash_count: 0,
+        disk_total_bytes,
+        disk_free_bytes,
+        disk_used_bytes,
     };
 
     for (kind, count, bytes) in grouped {
@@ -521,6 +682,106 @@ pub async fn get_storage_stats(
     Ok(ApiResponse::ok(stats))
 }
 
+pub async fn get_admin_duplicates(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> ApiResult<Json<ApiResponse<DuplicatesResponse>>> {
+    let rows: Vec<AdminFileInsightDto> = sqlx::query_as(&format!(
+        r#"
+        {ADMIN_FILE_INSIGHT_SELECT_SQL}
+        WHERE fl.deleted_at IS NULL
+          AND fl.sha256 IN (
+              SELECT sha256
+              FROM files
+              WHERE deleted_at IS NULL AND sha256 != '' AND sha256 != 'pending'
+              GROUP BY sha256
+              HAVING COUNT(*) > 1
+          )
+        ORDER BY fl.created_at ASC, fl.id ASC
+        "#
+    ))
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut grouped: BTreeMap<String, Vec<AdminFileInsightDto>> = BTreeMap::new();
+    for row in rows {
+        grouped.entry(row.sha256.clone()).or_default().push(row);
+    }
+
+    let mut groups: Vec<DuplicateGroupDto> = Vec::new();
+    for (sha256, files) in grouped {
+        let count = files.len();
+        if count < 2 {
+            continue;
+        }
+        let size_bytes = files.first().map(|f| f.size_bytes).unwrap_or(0);
+        let wasted_bytes = (count as i64 - 1).max(0) * size_bytes;
+        groups.push(DuplicateGroupDto {
+            sha256,
+            size_bytes,
+            wasted_bytes,
+            count,
+            files,
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        b.wasted_bytes
+            .cmp(&a.wasted_bytes)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.sha256.cmp(&b.sha256))
+    });
+
+    let total_groups = groups.len();
+    let total_duplicate_files: usize = groups.iter().map(|g| g.count.saturating_sub(1)).sum();
+    let total_wasted_bytes: i64 = groups.iter().map(|g| g.wasted_bytes).sum();
+
+    Ok(ApiResponse::ok(DuplicatesResponse {
+        groups,
+        total_groups,
+        total_duplicate_files,
+        total_wasted_bytes,
+    }))
+}
+
+pub async fn get_admin_insights(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Query(q): Query<AdminInsightsQuery>,
+) -> ApiResult<Json<ApiResponse<AdminInsightsResponse>>> {
+    let mode = match q.mode.as_deref() {
+        Some("largest") => "largest".to_string(),
+        _ => "stale".to_string(),
+    };
+    let limit = q.limit.unwrap_or(100).clamp(1, 200);
+
+    let order_clause = if mode == "largest" {
+        "fl.size_bytes DESC, fl.created_at DESC"
+    } else {
+        "COALESCE(fl.last_seen_at, 0) ASC, fl.size_bytes DESC, fl.created_at ASC"
+    };
+
+    let files: Vec<AdminFileInsightDto> = sqlx::query_as(&format!(
+        r#"
+        {ADMIN_FILE_INSIGHT_SELECT_SQL}
+        WHERE fl.deleted_at IS NULL
+        ORDER BY {order_clause}
+        LIMIT ?
+        "#
+    ))
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+
+    let total_bytes: i64 = files.iter().map(|f| f.size_bytes).sum();
+
+    Ok(ApiResponse::ok(AdminInsightsResponse {
+        mode,
+        files,
+        total_bytes,
+    }))
+}
+
 pub async fn purge_expired_trash(
     db: &SqlitePool,
     config: &AppConfig,
@@ -552,4 +813,56 @@ pub async fn purge_expired_trash(
     }
 
     Ok(purged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_disk_space_works_with_relative_paths() {
+        // Relative path with `./` and forward slash (matches `STORAGE_DIR=./storage` in server/.env)
+        let (total, free, used) = query_disk_space(std::path::Path::new("./src"));
+        assert!(total > 0, "expected non-zero disk total for ./src");
+        assert!(free <= total);
+        assert_eq!(used, total.saturating_sub(free));
+
+        // Explicit `./storage`-style relative directory test using a cleaned-up temp dir
+        let rel_dir_str = format!("./target/rel-disk-test-{}", uuid::Uuid::now_v7());
+        let rel_dir = std::path::Path::new(&rel_dir_str);
+        std::fs::create_dir_all(rel_dir).expect("create relative test dir");
+        let (rel_total, rel_free, rel_used) = query_disk_space(rel_dir);
+        let _ = std::fs::remove_dir_all(rel_dir);
+
+        assert!(
+            rel_total > 0,
+            "expected non-zero disk total for relative path {rel_dir_str}"
+        );
+        assert!(rel_free <= rel_total);
+        assert_eq!(rel_used, rel_total.saturating_sub(rel_free));
+        assert_eq!(rel_total, total);
+    }
+
+    #[test]
+    fn query_disk_space_handles_missing_path_without_panicking() {
+        let missing = std::path::Path::new("./nonexistent-fanvault-disk-test-path-xyz");
+        let (total, free, used) = query_disk_space(missing);
+        // On Windows GetVolumePathNameW may resolve to the parent volume root;
+        // on Unix statvfs returns an error and we fall back to (0, 0, 0).
+        assert!(free <= total);
+        assert_eq!(used, total.saturating_sub(free));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_standard_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\D:\_Projects\FanVault\storage")),
+            std::path::PathBuf::from(r"D:\_Projects\FanVault\storage")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::path::Path::new(r"\\?\UNC\nas\share\storage")),
+            std::path::PathBuf::from(r"\\nas\share\storage")
+        );
+    }
 }

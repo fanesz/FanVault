@@ -41,7 +41,7 @@ export function UploadProgressPill({
   return (
     <div
       className={`fixed right-4 z-30 flex flex-col items-end gap-2 transition-[transform,bottom] duration-200 ${
-        liftForBottomDock ? "bottom-28 sm:bottom-20" : "bottom-4"
+        liftForBottomDock ? "bottom-32 lg:bottom-20" : "bottom-20 lg:bottom-4"
       }`}
     >
       <AnimatePresence>

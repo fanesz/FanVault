@@ -1,4 +1,4 @@
-import useSWR, { useSWRConfig } from "swr";
+import useSWR, { unstable_serialize, useSWRConfig } from "swr";
 import type { ApiError } from "@stores/shared";
 import useSWRMutation from "swr/mutation";
 import { evictMedia } from "./mediaCache";
@@ -20,10 +20,15 @@ import type {
   VaultScope,
 } from "./vault.types";
 
-export function useVaultContents(scope: VaultScope, folderId: string | null, search: string) {
+export function useVaultContents(
+  scope: VaultScope,
+  folderId: string | null,
+  search: string,
+  uploadedBy?: string | null
+) {
   return useSWR<VaultContentsResponse, ApiError>(
-    vaultKeys.contents(scope, folderId, search),
-    () => vaultService.listContents(scope, folderId, search),
+    vaultKeys.contents(scope, folderId, search, uploadedBy),
+    () => vaultService.listContents(scope, folderId, search, uploadedBy),
     {
       keepPreviousData: true,
       refreshInterval: (latest) =>
@@ -64,8 +69,10 @@ export function useRevalidateVault() {
     mutate(
       (key) =>
         Array.isArray(key) &&
-        key[0] === "vault" &&
-        (key[1] === "contents" || key[1] === "tree" || key[1] === "storage")
+        ((key[0] === "vault" &&
+          (key[1] === "contents" || key[1] === "tree" || key[1] === "storage")) ||
+          (key[0] === "admin" &&
+            (key[1] === "duplicates" || key[1] === "insights" || key[1] === "trash")))
     );
 }
 
@@ -95,11 +102,60 @@ export function useUpdateFolderMutation() {
   );
 }
 
+type SwrCacheLike = ReturnType<typeof useSWRConfig>["cache"];
+
+function evictCachedFolderFiles(cache: SwrCacheLike, folderIds: string[]): void {
+  if (folderIds.length === 0) return;
+
+  const deletedFolders = new Set<string>(folderIds);
+
+  const treeData = cache.get(unstable_serialize(vaultKeys.tree()))?.data;
+  if (Array.isArray(treeData)) {
+    const nodes = treeData as FolderTreeNode[];
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const node of nodes) {
+        if (node.parentId && deletedFolders.has(node.parentId) && !deletedFolders.has(node.id)) {
+          deletedFolders.add(node.id);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  const fileIds = new Set<string>();
+  for (const key of cache.keys()) {
+    const data = cache.get(key)?.data;
+    if (!data || typeof data !== "object" || !("files" in data)) continue;
+    const contents = data as Partial<VaultContentsResponse>;
+    if (!Array.isArray(contents.files)) continue;
+
+    const folderMatches =
+      Boolean(contents.currentFolder && deletedFolders.has(contents.currentFolder.id)) ||
+      Boolean(contents.breadcrumbs?.some((b) => deletedFolders.has(b.id)));
+
+    for (const file of contents.files) {
+      if (folderMatches || (file.folderId && deletedFolders.has(file.folderId))) {
+        fileIds.add(file.id);
+      }
+    }
+  }
+
+  if (fileIds.size > 0) {
+    evictMedia(Array.from(fileIds));
+  }
+}
+
 export function useDeleteFolderMutation() {
+  const { cache } = useSWRConfig();
   const revalidate = useRevalidateVault();
   return useSWRMutation<void, ApiError, string, string>(
     "vault/delete-folder",
-    (_k, { arg }) => vaultService.deleteFolder(arg),
+    async (_k, { arg }) => {
+      await vaultService.deleteFolder(arg);
+      evictCachedFolderFiles(cache, [arg]);
+    },
     {
       onSuccess: () => {
         void revalidate();
@@ -109,10 +165,15 @@ export function useDeleteFolderMutation() {
 }
 
 export function useBulkDeleteFoldersMutation() {
+  const { cache } = useSWRConfig();
   const revalidate = useRevalidateVault();
   return useSWRMutation<{ count: number }, ApiError, string, string[]>(
     "vault/bulk-delete-folders",
-    (_k, { arg }) => vaultService.bulkDeleteFolders(arg),
+    async (_k, { arg }) => {
+      const res = await vaultService.bulkDeleteFolders(arg);
+      evictCachedFolderFiles(cache, arg);
+      return res;
+    },
     {
       onSuccess: () => {
         void revalidate();

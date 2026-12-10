@@ -1,0 +1,22 @@
+# Git & OS
+.git/
+.DS_Store
+Thumbs.db
+
+# Node / Bun / Frontend build artifacts
+app/node_modules/
+app/dist/
+app/src-tauri/target/
+app/src-tauri/gen/
+
+# Rust / Server build artifacts & runtime storage
+server/target/
+server/storage/
+*.db
+*.db-wal
+*.db-shm
+
+# Local env secrets
+.env
+server/.env
+app/.env

@@ -1,6 +1,7 @@
 import type { APIResponse } from "@types";
 import { apiClient, ApiError } from "@stores/shared";
 import API from "@stores/shared/api";
+import { evictMedia } from "./mediaCache";
 import type {
   BulkTransferFilesInput,
   BulkTransferFoldersInput,
@@ -19,7 +20,22 @@ import type {
   VaultScope,
 } from "./vault.types";
 
-const DIRECT_UPLOAD_THRESHOLD = 16 * 1024 * 1024; // 16 MB
+const DESKTOP_DIRECT_UPLOAD_THRESHOLD = 16 * 1024 * 1024; // 16 MB
+const MOBILE_DIRECT_UPLOAD_THRESHOLD = 4 * 1024 * 1024; // 4 MB
+const MOBILE_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB
+
+/**
+ * True on Android/iOS user agents or small touch devices. Mobile WebViews have tight renderer
+ * memory budgets, so uploads use smaller chunks with no parallelism.
+ */
+export function isMobileUploadProfile(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/Android|iPhone|iPad|iPod/i.test(ua)) return true;
+  const isTouch = (navigator.maxTouchPoints ?? 0) > 0;
+  const narrow = typeof window !== "undefined" && window.innerWidth < 768;
+  return isTouch && narrow;
+}
 
 function unwrap<T>(res: APIResponse<T>, fallback: string): T {
   if (res.data === null || res.data === undefined) {
@@ -54,11 +70,13 @@ class VaultService {
   async listContents(
     scope: VaultScope,
     folderId: string | null,
-    q: string
+    q: string,
+    uploadedBy?: string | null
   ): Promise<VaultContentsResponse> {
     const params: Record<string, string> = { scope };
     if (folderId) params.parent_id = folderId;
     if (q.trim()) params.q = q.trim();
+    if (uploadedBy && uploadedBy.trim()) params.uploaded_by = uploadedBy.trim();
     return unwrap(
       await this.api.GET<VaultContentsResponse>("/v1/folders", { params }),
       "Gagal memuat isi folder"
@@ -138,6 +156,7 @@ class VaultService {
 
   async deleteFile(fileId: string): Promise<void> {
     await this.api.DELETE<null>(`/v1/files/${fileId}`);
+    evictMedia([fileId]);
   }
 
   async bulkDeleteFiles(fileIds: string[]): Promise<{ deletedCount: number }> {
@@ -168,6 +187,13 @@ class VaultService {
     );
   }
 
+  async markFileSeen(fileId: string): Promise<{ lastSeenAt: number }> {
+    return unwrap(
+      await this.api.POST<{ lastSeenAt: number }>(`/v1/files/${fileId}/seen`, {}),
+      "Gagal mencatat waktu dilihat"
+    );
+  }
+
   async getStorageStats(): Promise<StorageStats> {
     return unwrap(
       await this.api.GET<StorageStats>("/v1/system/storage"),
@@ -195,13 +221,18 @@ class VaultService {
     visibility: ItemVisibility,
     onProgress: (percent: number) => void
   ): Promise<FileItem> {
-    if (file.size < DIRECT_UPLOAD_THRESHOLD) {
+    const mobile = isMobileUploadProfile();
+    const directThreshold = mobile ? MOBILE_DIRECT_UPLOAD_THRESHOLD : DESKTOP_DIRECT_UPLOAD_THRESHOLD;
+    if (file.size < directThreshold) {
       return withRetry(async () => {
         const form = new FormData();
         if (folderId) {
           form.append("folder_id", folderId);
         }
         form.append("visibility", folderId ? "private" : visibility);
+        if (file.lastModified > 0) {
+          form.append("last_modified", String(file.lastModified));
+        }
         form.append("file", file);
 
         const response = await apiClient.post<APIResponse<FileItem[]>>("/v1/files/upload", form, {
@@ -218,7 +249,7 @@ class VaultService {
       });
     }
 
-    // Chunked upload for >= 16MB files (Cloudflare Tunnel safe + max LAN speed)
+    // Chunked upload for files above the direct threshold (16 MB desktop / 4 MB mobile) (Cloudflare Tunnel safe + max LAN speed)
     const init = unwrap(
       await this.api.POST<InitUploadResponse>("/v1/uploads/init", {
         folderId,
@@ -226,6 +257,8 @@ class VaultService {
         filename: file.name,
         mimeType: file.type || "application/octet-stream",
         totalSize: file.size,
+        clientModifiedAt: file.lastModified > 0 ? file.lastModified : undefined,
+        chunkSize: mobile ? MOBILE_CHUNK_SIZE : undefined,
       }),
       "Gagal memulai unggahan"
     );
@@ -241,7 +274,7 @@ class VaultService {
       onProgress(pct);
     };
 
-    const workerCount = Math.min(3, totalChunks);
+    const workerCount = Math.min(mobile ? 1 : 3, totalChunks);
     const workers = Array.from({ length: workerCount }, async () => {
       while (true) {
         const index = nextChunk++;

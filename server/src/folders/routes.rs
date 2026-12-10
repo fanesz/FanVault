@@ -14,13 +14,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-pub(crate) const FILE_DTO_COLS: &str = "id, folder_id, owner_id, name, mime_type, media_kind, visibility, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, created_at, updated_at";
+pub(crate) const FILE_DTO_COLS: &str = "id, folder_id, owner_id, name, mime_type, media_kind, visibility, size_bytes, thumb_status, thumbhash, width, height, duration_ms, taken_at, gps_lat, gps_lon, created_at, updated_at, last_seen_at, COALESCE((SELECT u.display_name FROM users u WHERE u.id = files.owner_id), '') AS owner_name";
 
 #[derive(Debug, Deserialize)]
 pub struct ListFoldersQuery {
     pub scope: Option<String>,
     pub parent_id: Option<String>,
     pub q: Option<String>,
+    pub uploaded_by: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -51,6 +52,7 @@ pub struct FileDto {
     pub id: String,
     pub folder_id: Option<String>,
     pub owner_id: String,
+    pub owner_name: String,
     pub name: String,
     pub mime_type: String,
     pub media_kind: String,
@@ -62,8 +64,11 @@ pub struct FileDto {
     pub height: Option<i64>,
     pub duration_ms: Option<i64>,
     pub taken_at: Option<i64>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub last_seen_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -270,6 +275,11 @@ async fn list_vault_contents(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
+    let uploaded_by = query
+        .uploaded_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     // Search mode across all readable folders & files
     if let Some(ref q) = search {
@@ -289,14 +299,21 @@ async fn list_vault_contents(
         }
 
         let file_rows: Vec<FileDto> = sqlx::query_as(&format!(
-            "SELECT {FILE_DTO_COLS} FROM files WHERE deleted_at IS NULL AND LOWER(name) LIKE ? ORDER BY COALESCE(taken_at, created_at) DESC LIMIT 200"
+            "SELECT {FILE_DTO_COLS} FROM files WHERE deleted_at IS NULL AND LOWER(name) LIKE ? AND (? IS NULL OR owner_id = ?) ORDER BY COALESCE(taken_at, created_at) DESC LIMIT 200"
         ))
         .bind(&like_pattern)
+        .bind(uploaded_by)
+        .bind(uploaded_by)
         .fetch_all(&state.db)
         .await?;
 
         let mut files = Vec::new();
         for file in file_rows {
+            if let Some(uid) = uploaded_by {
+                if file.owner_id != uid {
+                    continue;
+                }
+            }
             let (can_read, _) = crate::folders::access::resolve_file_read_write(
                 &state.db,
                 &auth_user,
@@ -350,12 +367,16 @@ async fn list_vault_contents(
             }
         }
 
-        let files: Vec<FileDto> = sqlx::query_as(&format!(
+        let mut files: Vec<FileDto> = sqlx::query_as(&format!(
             "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id = ? AND deleted_at IS NULL ORDER BY COALESCE(taken_at, created_at) DESC"
         ))
         .bind(parent_id)
         .fetch_all(&state.db)
         .await?;
+
+        if let Some(uid) = uploaded_by {
+            files.retain(|f| f.owner_id == uid);
+        }
 
         let breadcrumbs = build_breadcrumbs(&state, &auth_user, parent_id).await?;
         let can_upload_here = current_folder.can_write;
@@ -425,7 +446,7 @@ async fn list_vault_contents(
         }
     }
 
-    let files: Vec<FileDto> = match scope {
+    let mut files: Vec<FileDto> = match scope {
         "public" => {
             sqlx::query_as(&format!(
                 "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id IS NULL AND deleted_at IS NULL AND visibility = 'public' ORDER BY COALESCE(taken_at, created_at) DESC"
@@ -451,6 +472,10 @@ async fn list_vault_contents(
             .await?
         }
     };
+
+    if let Some(uid) = uploaded_by {
+        files.retain(|f| f.owner_id == uid);
+    }
 
     Ok(ApiResponse::ok(VaultContentsResponse {
         current_folder: None,
@@ -944,7 +969,7 @@ async fn bulk_copy_folders(
                 UNION ALL
                 SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.deleted_at IS NULL
             )
-            SELECT id, folder_id, owner_id, name, mime_type, media_kind, visibility, size_bytes, sha256, storage_rel, thumb_status, thumbhash, width, height, duration_ms, taken_at
+            SELECT id, folder_id, owner_id, name, mime_type, media_kind, visibility, size_bytes, sha256, storage_rel, thumb_status, thumbhash, width, height, duration_ms, taken_at, gps_lat, gps_lon, meta_version
             FROM files
             WHERE folder_id IN (SELECT id FROM tree) AND deleted_at IS NULL
             "#,

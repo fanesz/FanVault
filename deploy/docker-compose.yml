@@ -1,8 +1,8 @@
 services:
   fanvault-server:
     build:
-      context: ../server
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     container_name: fanvault-server
     restart: unless-stopped
     network_mode: host
@@ -14,4 +14,3 @@ services:
       - STATIC_WEB_DIR=/data/web
     volumes:
       - ../server/storage:/data/storage
-      - ../app/dist:/data/web:ro

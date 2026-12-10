@@ -32,8 +32,17 @@ pub fn thumb_path(config: &AppConfig, file_id: &str) -> PathBuf {
     config.thumbs_dir().join(thumb_rel_path(file_id))
 }
 
+pub fn micro_thumb_path(config: &AppConfig, file_id: &str) -> PathBuf {
+    config.thumbs_dir().join("sm").join(thumb_rel_path(file_id))
+}
+
 pub fn preview_path(config: &AppConfig, file_id: &str) -> PathBuf {
     config.previews_dir().join(thumb_rel_path(file_id))
+}
+
+pub fn video_stream_path(config: &AppConfig, file_id: &str) -> PathBuf {
+    let (a, b) = shard_prefix(file_id);
+    config.previews_dir().join(format!("{a}/{b}/{file_id}.mp4"))
 }
 
 pub fn classify_media_kind(mime_type: &str, filename: &str) -> &'static str {
@@ -69,7 +78,9 @@ pub async fn remove_file_variants(config: &AppConfig, file_id: &str, storage_rel
     let paths = [
         original_path(config, storage_rel),
         thumb_path(config, file_id),
+        micro_thumb_path(config, file_id),
         preview_path(config, file_id),
+        video_stream_path(config, file_id),
     ];
     for path in paths {
         if path.exists() {
@@ -99,6 +110,15 @@ pub async fn copy_file_variants(
             tokio::fs::create_dir_all(parent).await?;
         }
         let _ = tokio::fs::copy(&src_thumb, &dst_thumb).await;
+    }
+
+    let src_micro = micro_thumb_path(config, src_file_id);
+    if src_micro.exists() {
+        let dst_micro = micro_thumb_path(config, dst_file_id);
+        if let Some(parent) = dst_micro.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let _ = tokio::fs::copy(&src_micro, &dst_micro).await;
     }
 
     let src_prev = preview_path(config, src_file_id);

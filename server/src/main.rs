@@ -5,6 +5,7 @@ use fanvault_server::mdns::start_mdns_advertiser;
 use fanvault_server::media::worker::spawn_media_worker;
 use fanvault_server::state::AppState;
 use fanvault_server::build_router;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
@@ -69,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         config: config.clone(),
         media_worker,
+        transcode_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     };
 
     let app = build_router(state);

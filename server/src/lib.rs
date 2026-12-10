@@ -60,6 +60,8 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/auth", auth::routes::router())
         .nest("/users", users::routes::user_router())
         .nest("/admin/trash", trash::trash_router())
+        .route("/admin/duplicates", get(trash::get_admin_duplicates))
+        .route("/admin/insights", get(trash::get_admin_insights))
         .nest("/admin", users::routes::admin_router())
         .route("/system/storage", get(trash::get_storage_stats))
         .nest("/folders", folders::routes::router())

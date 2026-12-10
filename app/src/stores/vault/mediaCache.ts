@@ -1,7 +1,53 @@
 import { useEffect, useState } from "react";
 import { apiClient } from "@stores/shared";
 
-export type MediaTier = "thumb" | "preview";
+export type MediaTier = "thumb_sm" | "thumb" | "preview" | "original";
+export type MediaVariant = MediaTier;
+
+const ALL_TIERS: readonly MediaTier[] = ["thumb_sm", "thumb", "preview", "original"];
+
+const RENDERABLE_ORIGINAL_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+  "image/svg+xml",
+]);
+
+const RENDERABLE_ORIGINAL_EXTS = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".avif",
+  ".bmp",
+  ".svg",
+]);
+
+export function isBrowserRenderableOriginal(mimeType: string, filename?: string): boolean {
+  const normalizedMime = (mimeType || "").split(";")[0].trim().toLowerCase();
+  if (RENDERABLE_ORIGINAL_MIMES.has(normalizedMime)) {
+    return true;
+  }
+
+  if (
+    normalizedMime &&
+    normalizedMime !== "application/octet-stream" &&
+    normalizedMime !== "binary/octet-stream"
+  ) {
+    return false;
+  }
+
+  if (!filename) return false;
+  const trimmed = filename.trim().toLowerCase();
+  const dotIdx = trimmed.lastIndexOf(".");
+  if (dotIdx < 0 || dotIdx === trimmed.length - 1) return false;
+  return RENDERABLE_ORIGINAL_EXTS.has(trimmed.slice(dotIdx));
+}
 
 interface Tier1Entry {
   objectUrl: string;
@@ -20,27 +66,90 @@ interface MediaIdbRecord {
 }
 
 const TIER1_LIMITS: Record<MediaTier, number> = {
+  thumb_sm: 800, // 160px WebP ~3 KB each
   thumb: 300,
   preview: 48,
+  original: 12,
 };
 
 const IDB_NAME = "fanvault-media-cache-v1";
 const IDB_VERSION = 1;
 const IDB_STORE = "media";
+export const IDB_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const IDB_MAX_COUNT = 500;
-const IDB_MAX_BYTES = 150 * 1024 * 1024; // 150 MB
+const IDB_MAX_BYTES = 250 * 1024 * 1024; // 250 MB
+const IDB_MAX_ORIGINAL_ITEM_BYTES = 25 * 1024 * 1024; // 25 MB
 
 const tier1Maps: Record<MediaTier, Map<string, Tier1Entry>> = {
+  thumb_sm: new Map(),
   thumb: new Map(),
   preview: new Map(),
+  original: new Map(),
 };
 
-const inflight = new Map<string, Promise<string | null>>();
+/** Max simultaneous network fetches for media blobs (keeps home-server load bounded). */
+export const MAX_CONCURRENT_FETCHES = 8;
+
+type MediaRequestState = "idb" | "queued" | "active" | "done";
+
+interface MediaRequest {
+  key: string;
+  subscribers: number;
+  controller: AbortController;
+  state: MediaRequestState;
+  dequeue: (() => void) | null;
+  promise: Promise<string | null>;
+}
+
+interface FetchWaiter {
+  resolve: (granted: boolean) => void;
+}
+
+const inflight = new Map<string, MediaRequest>();
+const highPriorityQueue: FetchWaiter[] = [];
+const lowPriorityQueue: FetchWaiter[] = [];
+let activeFetches = 0;
+
+function pumpFetchQueue() {
+  while (activeFetches < MAX_CONCURRENT_FETCHES) {
+    // Preview/original (user is looking at it) first, FIFO.
+    // Thumbnails LIFO: the most recently mounted tiles are the ones on screen.
+    const next = highPriorityQueue.shift() ?? lowPriorityQueue.pop();
+    if (!next) return;
+    activeFetches += 1;
+    next.resolve(true);
+  }
+}
+
+function acquireFetchSlot(request: MediaRequest, tier: MediaTier): Promise<boolean> {
+  if (activeFetches < MAX_CONCURRENT_FETCHES) {
+    activeFetches += 1;
+    return Promise.resolve(true);
+  }
+  const queue = tier === "preview" || tier === "original" ? highPriorityQueue : lowPriorityQueue;
+  return new Promise<boolean>((resolve) => {
+    const waiter: FetchWaiter = { resolve };
+    queue.push(waiter);
+    request.dequeue = () => {
+      const idx = queue.indexOf(waiter);
+      if (idx >= 0) queue.splice(idx, 1);
+      request.dequeue = null;
+      resolve(false);
+    };
+  });
+}
+
+function releaseFetchSlot() {
+  activeFetches = Math.max(0, activeFetches - 1);
+  pumpFetchQueue();
+}
+
 let idbPromise: Promise<IDBDatabase | null> | null = null;
-let pruneTimer: number | null = null;
+let pruneTimer: ReturnType<typeof setTimeout> | null = null;
+let startupPruneScheduled = false;
 
 function isObjectUrlReferenced(url: string): boolean {
-  for (const tier of ["thumb", "preview"] as const) {
+  for (const tier of ALL_TIERS) {
     for (const entry of tier1Maps[tier].values()) {
       if (entry.objectUrl === url) return true;
     }
@@ -127,6 +236,10 @@ function openIdb(): Promise<IDBDatabase | null> {
           idbPromise = null;
         };
         resolve(db);
+        if (!startupPruneScheduled) {
+          startupPruneScheduled = true;
+          schedulePrune();
+        }
       };
       req.onerror = () => resolve(null);
       req.onblocked = () => resolve(null);
@@ -138,11 +251,32 @@ function openIdb(): Promise<IDBDatabase | null> {
   return idbPromise;
 }
 
+function isRecordExpired(record: MediaIdbRecord, now = Date.now()): boolean {
+  return typeof record.lastAccess !== "number" || now - record.lastAccess > IDB_TTL_MS;
+}
+
+async function idbDeleteKeys(db: IDBDatabase, keys: Iterable<string>): Promise<void> {
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const store = tx.objectStore(IDB_STORE);
+      for (const key of keys) {
+        store.delete(key);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 async function idbGet(key: string): Promise<MediaIdbRecord | null> {
   const db = await openIdb();
   if (!db) return null;
 
-  return new Promise((resolve) => {
+  const rec = await new Promise<MediaIdbRecord | null>((resolve) => {
     try {
       const tx = db.transaction(IDB_STORE, "readonly");
       const req = tx.objectStore(IDB_STORE).get(key);
@@ -152,6 +286,15 @@ async function idbGet(key: string): Promise<MediaIdbRecord | null> {
       resolve(null);
     }
   });
+
+  if (!rec) return null;
+
+  if (isRecordExpired(rec)) {
+    await idbDeleteKeys(db, [key]);
+    return null;
+  }
+
+  return rec;
 }
 
 async function idbTouch(record: MediaIdbRecord): Promise<void> {
@@ -162,6 +305,37 @@ async function idbTouch(record: MediaIdbRecord): Promise<void> {
     tx.objectStore(IDB_STORE).put({ ...record, lastAccess: Date.now() });
   } catch {
     // Non-fatal
+  }
+}
+
+export async function pruneExpiredMediaCache(): Promise<number> {
+  const db = await openIdb();
+  if (!db) return 0;
+
+  try {
+    const records = await new Promise<MediaIdbRecord[]>((resolve) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).getAll();
+      req.onsuccess = () => resolve((req.result as MediaIdbRecord[] | undefined) ?? []);
+      req.onerror = () => resolve([]);
+    });
+
+    if (records.length === 0) return 0;
+
+    const now = Date.now();
+    const expiredKeys: string[] = [];
+    for (const rec of records) {
+      if (isRecordExpired(rec, now)) {
+        expiredKeys.push(rec.key);
+      }
+    }
+
+    if (expiredKeys.length === 0) return 0;
+
+    await idbDeleteKeys(db, expiredKeys);
+    return expiredKeys.length;
+  } catch {
+    return 0;
   }
 }
 
@@ -179,26 +353,35 @@ async function pruneIndexedDb(): Promise<void> {
 
     if (records.length === 0) return;
 
-    let totalBytes = records.reduce((sum, r) => sum + (r.bytes || r.blob.size || 0), 0);
-    if (records.length <= IDB_MAX_COUNT && totalBytes <= IDB_MAX_BYTES) return;
+    const now = Date.now();
+    const toDelete = new Set<string>();
+    const fresh: MediaIdbRecord[] = [];
 
-    records.sort((a, b) => a.lastAccess - b.lastAccess);
-    const toDelete: string[] = [];
-    let remainingCount = records.length;
-
+    // 1. Delete ALL records older than 7 days regardless of count/bytes
     for (const rec of records) {
-      if (remainingCount <= IDB_MAX_COUNT && totalBytes <= IDB_MAX_BYTES) break;
-      toDelete.push(rec.key);
-      remainingCount -= 1;
-      totalBytes -= rec.bytes || rec.blob.size || 0;
+      if (isRecordExpired(rec, now)) {
+        toDelete.add(rec.key);
+      } else {
+        fresh.push(rec);
+      }
     }
 
-    if (toDelete.length > 0) {
-      const tx = db.transaction(IDB_STORE, "readwrite");
-      const store = tx.objectStore(IDB_STORE);
-      for (const key of toDelete) {
-        store.delete(key);
+    // 2. Apply LRU count and byte limits to remaining non-expired records
+    let totalBytes = fresh.reduce((sum, r) => sum + (r.bytes || r.blob.size || 0), 0);
+    if (fresh.length > IDB_MAX_COUNT || totalBytes > IDB_MAX_BYTES) {
+      fresh.sort((a, b) => a.lastAccess - b.lastAccess);
+      let remainingCount = fresh.length;
+
+      for (const rec of fresh) {
+        if (remainingCount <= IDB_MAX_COUNT && totalBytes <= IDB_MAX_BYTES) break;
+        toDelete.add(rec.key);
+        remainingCount -= 1;
+        totalBytes -= rec.bytes || rec.blob.size || 0;
       }
+    }
+
+    if (toDelete.size > 0) {
+      await idbDeleteKeys(db, toDelete);
     }
   } catch {
     // Non-fatal
@@ -207,7 +390,8 @@ async function pruneIndexedDb(): Promise<void> {
 
 function schedulePrune() {
   if (pruneTimer !== null) return;
-  pruneTimer = window.setTimeout(() => {
+  const setTimer = typeof window !== "undefined" ? window.setTimeout : setTimeout;
+  pruneTimer = setTimer(() => {
     pruneTimer = null;
     void pruneIndexedDb();
   }, 1500);
@@ -274,30 +458,75 @@ export function isMediaFinal(fileId: string, tier: MediaTier): boolean {
 }
 
 /**
- * Resolves a media variant via Tier-1 RAM LRU -> Tier-2 IndexedDB -> authenticated fetch.
+ * Starts (or joins) a ref-counted media request. Call `release()` when the consumer no
+ * longer needs the result (e.g. tile unmounted): once the last subscriber releases, a queued
+ * request is dropped and an in-flight network fetch is aborted.
  */
-export async function getMediaUrl(
+function requestMedia(
   fileId: string,
   tier: MediaTier,
   options?: { forceUpgrade?: boolean }
-): Promise<string | null> {
+): { promise: Promise<string | null>; release: () => void } {
   const forceUpgrade = Boolean(options?.forceUpgrade);
   if (!forceUpgrade) {
     const warm = peekMediaUrl(fileId, tier);
-    if (warm) return warm;
+    if (warm) return { promise: Promise.resolve(warm), release: () => {} };
   }
 
   const inflightKey = forceUpgrade ? `${fileId}:${tier}:upgrade` : `${fileId}:${tier}`;
-  const pending = inflight.get(inflightKey);
-  if (pending) return pending;
+  let request = inflight.get(inflightKey);
+  if (request) {
+    request.subscribers += 1;
+  } else {
+    request = startMediaRequest(inflightKey, fileId, tier, forceUpgrade);
+  }
 
-  const task = (async (): Promise<string | null> => {
+  const active = request;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    active.subscribers -= 1;
+    if (active.subscribers > 0 || active.state === "done") return;
+
+    // Last subscriber gone: detach so new requesters start fresh, then cancel.
+    if (inflight.get(active.key) === active) inflight.delete(active.key);
+    if (active.dequeue) {
+      active.dequeue();
+    } else if (active.state === "active") {
+      active.controller.abort();
+    }
+  };
+  return { promise: active.promise, release };
+}
+
+function startMediaRequest(
+  inflightKey: string,
+  fileId: string,
+  tier: MediaTier,
+  forceUpgrade: boolean
+): MediaRequest {
+  const request: MediaRequest = {
+    key: inflightKey,
+    subscribers: 1,
+    controller: new AbortController(),
+    state: "idb",
+    dequeue: null,
+    promise: Promise.resolve(null),
+  };
+
+  const isCancelled = () => request.subscribers <= 0;
+
+  request.promise = (async (): Promise<string | null> => {
+    let slotHeld = false;
     try {
+      const shouldPreDecode = tier === "preview" || tier === "original";
+
       if (!forceUpgrade) {
         const rec = await idbGet(`${fileId}:${tier}`);
         if (rec?.blob) {
           const objectUrl = URL.createObjectURL(rec.blob);
-          const img = tier === "preview" ? await preDecodeImage(objectUrl) : undefined;
+          const img = shouldPreDecode ? await preDecodeImage(objectUrl) : undefined;
           setTier1(fileId, tier, {
             objectUrl,
             img,
@@ -309,24 +538,50 @@ export async function getMediaUrl(
         }
       }
 
-      const res = await apiClient.get<Blob>(`/v1/files/${fileId}/${tier}`, {
-        responseType: "blob",
-      });
+      if (isCancelled()) return null;
+
+      request.state = "queued";
+      slotHeld = await acquireFetchSlot(request, tier);
+      if (!slotHeld || isCancelled()) return null;
+      request.state = "active";
+
+      const signal = request.controller.signal;
+      const res =
+        tier === "original"
+          ? await apiClient.get<Blob>(`/v1/files/${fileId}/download`, {
+            params: { inline: 1 },
+            responseType: "blob",
+            signal,
+          })
+          : tier === "thumb_sm"
+            ? await apiClient.get<Blob>(`/v1/files/${fileId}/thumb`, {
+              params: { size: "sm" },
+              responseType: "blob",
+              signal,
+            })
+            : await apiClient.get<Blob>(`/v1/files/${fileId}/${tier}`, {
+              responseType: "blob",
+              signal,
+            });
       const blob = res.data;
       if (!(blob instanceof Blob) || blob.size === 0) {
         return null;
       }
 
-      const headersObj = (res.headers ?? {}) as Record<string, unknown> & {
-        get?: (name: string) => unknown;
-      };
-      const variantHeader = readHeaderValue(headersObj, "x-fanvault-variant");
-      const cacheControl = readHeaderValue(headersObj, "cache-control");
-      const isFinal =
-        variantHeader === "ready" || cacheControl.includes("immutable");
+      let isFinal: boolean;
+      if (tier === "original") {
+        isFinal = true;
+      } else {
+        const headersObj = (res.headers ?? {}) as Record<string, unknown> & {
+          get?: (name: string) => unknown;
+        };
+        const variantHeader = readHeaderValue(headersObj, "x-fanvault-variant");
+        const cacheControl = readHeaderValue(headersObj, "cache-control");
+        isFinal = variantHeader === "ready" || cacheControl.includes("immutable");
+      }
 
       const objectUrl = URL.createObjectURL(blob);
-      const img = tier === "preview" ? await preDecodeImage(objectUrl) : undefined;
+      const img = shouldPreDecode ? await preDecodeImage(objectUrl) : undefined;
 
       // Skip swapping if Tier-1 was already promoted to final concurrently
       const current = tier1Maps[tier].get(fileId);
@@ -342,7 +597,9 @@ export async function getMediaUrl(
         bytes: blob.size,
       });
 
-      if (isFinal) {
+      const shouldPersistIdb =
+        isFinal && (tier !== "original" || blob.size <= IDB_MAX_ORIGINAL_ITEM_BYTES);
+      if (shouldPersistIdb) {
         void idbPut(fileId, tier, blob);
       }
 
@@ -350,12 +607,27 @@ export async function getMediaUrl(
     } catch {
       return null;
     } finally {
-      inflight.delete(inflightKey);
+      request.state = "done";
+      request.dequeue = null;
+      if (slotHeld) releaseFetchSlot();
+      if (inflight.get(inflightKey) === request) inflight.delete(inflightKey);
     }
   })();
 
-  inflight.set(inflightKey, task);
-  return task;
+  inflight.set(inflightKey, request);
+  return request;
+}
+
+/**
+ * Resolves a media variant via Tier-1 RAM LRU -> Tier-2 IndexedDB -> bounded authenticated fetch.
+ * Callers of this function are never cancelled (use `useCachedMedia` for unmount cancellation).
+ */
+export async function getMediaUrl(
+  fileId: string,
+  tier: MediaTier,
+  options?: { forceUpgrade?: boolean }
+): Promise<string | null> {
+  return requestMedia(fileId, tier, options).promise;
 }
 
 export function prefetchMedia(fileId: string, tier: MediaTier): void {
@@ -368,7 +640,10 @@ export function prefetchMedia(fileId: string, tier: MediaTier): void {
  * thumbnails and Lightbox previews render in 0ms before server WebP finishes.
  */
 export function seedFromUploadedFile(fileId: string, file: File): void {
+  // Never allocate extra memory for videos / non-images / huge images (Android WebView OOM).
   if (!file.type.startsWith("image/")) return;
+  if (file.size > IDB_MAX_ORIGINAL_ITEM_BYTES) return;
+  const canRenderOriginal = isBrowserRenderableOriginal(file.type, file.name);
 
   const fullUrl = URL.createObjectURL(file);
   setTier1(fileId, "preview", {
@@ -381,11 +656,26 @@ export function seedFromUploadedFile(fileId: string, file: File): void {
     isFinal: false,
     bytes: file.size,
   });
+  if (canRenderOriginal) {
+    setTier1(fileId, "original", {
+      objectUrl: fullUrl,
+      isFinal: true,
+      bytes: file.size,
+    });
+    if (file.size <= IDB_MAX_ORIGINAL_ITEM_BYTES) {
+      void idbPut(fileId, "original", file);
+    }
+  }
 
   void preDecodeImage(fullUrl).then((decoded) => {
+    if (!decoded) return;
     const prevEntry = tier1Maps.preview.get(fileId);
-    if (prevEntry && prevEntry.objectUrl === fullUrl && decoded) {
+    if (prevEntry && prevEntry.objectUrl === fullUrl) {
       prevEntry.img = decoded;
+    }
+    const origEntry = tier1Maps.original.get(fileId);
+    if (origEntry && origEntry.objectUrl === fullUrl) {
+      origEntry.img = decoded;
     }
   });
 
@@ -447,7 +737,7 @@ export function seedFromUploadedFile(fileId: string, file: File): void {
 export function evictMedia(fileIds: string[]): void {
   if (fileIds.length === 0) return;
   for (const fileId of fileIds) {
-    for (const tier of ["thumb", "preview"] as const) {
+    for (const tier of ALL_TIERS) {
       const entry = tier1Maps[tier].get(fileId);
       if (entry) {
         tier1Maps[tier].delete(fileId);
@@ -462,8 +752,9 @@ export function evictMedia(fileIds: string[]): void {
       const tx = db.transaction(IDB_STORE, "readwrite");
       const store = tx.objectStore(IDB_STORE);
       for (const fileId of fileIds) {
-        store.delete(`${fileId}:thumb`);
-        store.delete(`${fileId}:preview`);
+        for (const tier of ALL_TIERS) {
+          store.delete(`${fileId}:${tier}`);
+        }
       }
     } catch {
       // Non-fatal
@@ -476,7 +767,7 @@ export async function getMediaCacheStats(): Promise<{ count: number; totalBytes:
   if (!db) {
     let memCount = 0;
     let memBytes = 0;
-    for (const tier of ["thumb", "preview"] as const) {
+    for (const tier of ALL_TIERS) {
       for (const entry of tier1Maps[tier].values()) {
         memCount += 1;
         memBytes += entry.bytes;
@@ -502,8 +793,16 @@ export async function getMediaCacheStats(): Promise<{ count: number; totalBytes:
 }
 
 export async function clearMediaCache(): Promise<void> {
+  for (const request of inflight.values()) {
+    request.subscribers = 0;
+    if (request.dequeue) {
+      request.dequeue();
+    } else if (request.state === "active") {
+      request.controller.abort();
+    }
+  }
   inflight.clear();
-  for (const tier of ["thumb", "preview"] as const) {
+  for (const tier of ALL_TIERS) {
     for (const entry of tier1Maps[tier].values()) {
       try {
         URL.revokeObjectURL(entry.objectUrl);
@@ -529,6 +828,10 @@ export async function clearMediaCache(): Promise<void> {
   });
 }
 
+function isThumbTier(tier: MediaTier): boolean {
+  return tier === "thumb" || tier === "thumb_sm";
+}
+
 export type CachedMediaStatus = "idle" | "loading" | "ready" | "pending" | "error";
 
 export function useCachedMedia(
@@ -536,7 +839,8 @@ export function useCachedMedia(
   tier: MediaTier,
   thumbStatus?: string
 ): { url: string | null; status: CachedMediaStatus; isSyncHit: boolean } {
-  const shouldSkip = !fileId || (tier === "thumb" && thumbStatus === "none");
+  const effectiveThumbStatus = tier === "original" ? undefined : thumbStatus;
+  const shouldSkip = !fileId || (isThumbTier(tier) && effectiveThumbStatus === "none");
   const syncHit = shouldSkip ? null : peekMediaUrl(fileId, tier);
 
   const [state, setState] = useState<{
@@ -552,44 +856,52 @@ export function useCachedMedia(
       ? "idle"
       : syncHit
         ? "ready"
-        : thumbStatus === "pending"
+        : effectiveThumbStatus === "pending"
           ? "pending"
           : "loading",
   }));
 
   useEffect(() => {
-    if (!fileId || (tier === "thumb" && thumbStatus === "none")) {
+    if (!fileId || (isThumbTier(tier) && effectiveThumbStatus === "none")) {
       setState({ fileId, tier, url: null, status: "idle" });
       return;
     }
 
     let cancelled = false;
+    const releases: Array<() => void> = [];
+    const releaseAll = () => {
+      cancelled = true;
+      for (const release of releases) release();
+    };
     const warmUrl = peekMediaUrl(fileId, tier);
     const alreadyFinal = isMediaFinal(fileId, tier);
 
     if (warmUrl) {
       setState({ fileId, tier, url: warmUrl, status: "ready" });
 
-      if (thumbStatus === "ready" && !alreadyFinal) {
-        void getMediaUrl(fileId, tier, { forceUpgrade: true }).then((upgraded) => {
+      if (effectiveThumbStatus === "ready" && !alreadyFinal) {
+        const upgrade = requestMedia(fileId, tier, { forceUpgrade: true });
+        releases.push(upgrade.release);
+        void upgrade.promise.then((upgraded) => {
           if (!cancelled && upgraded) {
             setState({ fileId, tier, url: upgraded, status: "ready" });
           }
         });
       }
-      return () => {
-        cancelled = true;
-      };
+      return releaseAll;
     }
 
     setState({
       fileId,
       tier,
       url: null,
-      status: thumbStatus === "pending" ? "pending" : "loading",
+      status: effectiveThumbStatus === "pending" ? "pending" : "loading",
     });
 
-    void getMediaUrl(fileId, tier).then((resolved) => {
+    // Acquire a ref-counted handle: unmounting (fast scroll) drops queued / aborts in-flight fetches.
+    const handle = requestMedia(fileId, tier);
+    releases.push(handle.release);
+    void handle.promise.then((resolved) => {
       if (cancelled) return;
       if (resolved) {
         setState({ fileId, tier, url: resolved, status: "ready" });
@@ -598,15 +910,13 @@ export function useCachedMedia(
           fileId,
           tier,
           url: null,
-          status: thumbStatus === "pending" ? "pending" : "error",
+          status: effectiveThumbStatus === "pending" ? "pending" : "error",
         });
       }
     });
 
-    return () => {
-      cancelled = true;
-    };
-  }, [fileId, tier, thumbStatus]);
+    return releaseAll;
+  }, [fileId, tier, effectiveThumbStatus]);
 
   if (state.fileId === fileId && state.tier === tier) {
     return {
@@ -618,7 +928,13 @@ export function useCachedMedia(
 
   return {
     url: syncHit,
-    status: shouldSkip ? "idle" : syncHit ? "ready" : thumbStatus === "pending" ? "pending" : "loading",
+    status: shouldSkip
+      ? "idle"
+      : syncHit
+        ? "ready"
+        : effectiveThumbStatus === "pending"
+          ? "pending"
+          : "loading",
     isSyncHit: Boolean(syncHit),
   };
 }

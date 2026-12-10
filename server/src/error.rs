@@ -68,6 +68,8 @@ pub enum AppError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    NotImplemented(String),
     #[error("Internal error: {0}")]
     Internal(#[from] anyhow::Error),
 }
@@ -95,6 +97,7 @@ impl IntoResponse for AppError {
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+            AppError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg.clone()),
             AppError::Internal(err) => {
                 tracing::error!(error = ?err, "Unhandled internal server error");
                 (

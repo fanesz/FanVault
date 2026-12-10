@@ -13,9 +13,13 @@ function getSystemTheme(): ResolvedTheme {
 
 function getInitialPreference(): ThemePreference {
   if (typeof window === "undefined") return "system";
-  const saved = window.localStorage.getItem(THEME_KEY);
-  if (saved === "light" || saved === "dark" || saved === "system") {
-    return saved;
+  try {
+    const saved = window.localStorage.getItem(THEME_KEY);
+    if (saved === "light" || saved === "dark" || saved === "system") {
+      return saved;
+    }
+  } catch {
+    // Fallback to system theme when storage is unavailable
   }
   return "system";
 }
@@ -48,13 +52,18 @@ interface ThemeStore {
 
 const initialPref = getInitialPreference();
 const initialResolved = resolveTheme(initialPref);
+applyThemeToDom(initialResolved);
 
 export const useThemeStore = create<ThemeStore>((set, get) => ({
   preference: initialPref,
   theme: initialResolved,
   setTheme: (preference) => {
     if (typeof window !== "undefined") {
-      window.localStorage.setItem(THEME_KEY, preference);
+      try {
+        window.localStorage.setItem(THEME_KEY, preference);
+      } catch {
+        // Ignore storage write errors
+      }
     }
     const theme = resolveTheme(preference);
     applyThemeToDom(theme);

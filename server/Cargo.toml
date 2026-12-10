@@ -32,6 +32,7 @@ mdns-sd = "0.13"
 mime_guess = "2"
 futures-util = { version = "0.3", features = ["io"] }
 dotenvy = "0.15"
+fs4 = { version = "1.1", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"

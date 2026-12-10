@@ -1,20 +1,43 @@
 use futures_util::StreamExt;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 
-#[derive(Debug, Serialize)]
+const DEFAULT_SERVER_PORT: u16 = 7103;
+const MDNS_TOTAL_WINDOW_MS: u64 = 4_500;
+const MDNS_EARLY_EXIT_GRACE_MS: u64 = 350;
+const MDNS_FALLBACK_DELAY_MS: u64 = 2_200;
+const SUBNET_SCAN_CONCURRENCY: usize = 48;
+const SUBNET_CONNECT_TIMEOUT_MS: u64 = 650;
+const SUBNET_REQUEST_TIMEOUT_MS: u64 = 1_000;
+const SUBNET_SCAN_MAX_MS: u64 = 4_500;
+
+#[derive(Debug, Serialize, Clone)]
 pub struct DiscoveredServer {
     pub url: String,
     pub server_id: Option<String>,
     pub host: String,
     pub port: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct HealthResponse {
+    success: Option<bool>,
+    data: Option<HealthData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HealthData {
+    #[serde(alias = "serverId")]
+    server_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -38,53 +61,275 @@ pub struct NativeDownloadSummary {
     pub failed: usize,
 }
 
-#[tauri::command]
-pub async fn discover_lan_server() -> Result<Vec<DiscoveredServer>, String> {
-    tokio::task::spawn_blocking(|| {
-        let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
-        let receiver = daemon
-            .browse("_fanvault._tcp.local.")
-            .map_err(|e| e.to_string())?;
+fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
+}
 
-        let deadline = Instant::now() + Duration::from_millis(1200);
-        let mut servers = Vec::new();
-        let mut seen_urls = std::collections::HashSet::new();
+fn detect_local_private_ipv4() -> Option<Ipv4Addr> {
+    let probes = [
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+    ];
 
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match receiver.recv_timeout(remaining.min(Duration::from_millis(150))) {
-                Ok(ServiceEvent::ServiceResolved(info)) => {
-                    let port = info.get_port();
-                    let server_id = info
-                        .get_properties()
-                        .get_property_val_str("server_id")
-                        .map(ToOwned::to_owned);
+    for target in probes {
+        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect(target).is_ok() {
+                if let Ok(local) = socket.local_addr() {
+                    if let std::net::SocketAddr::V4(v4) = local {
+                        let ip = *v4.ip();
+                        if is_private_lan_ipv4(ip) {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
-                    for addr in info.get_addresses() {
-                        if addr.is_ipv4() {
-                            let host = addr.to_string();
-                            let url = format!("http://{host}:{port}");
-                            if seen_urls.insert(url.clone()) {
-                                servers.push(DiscoveredServer {
-                                    url,
-                                    server_id: server_id.clone(),
-                                    host,
-                                    port,
-                                });
+fn discover_via_mdns(cancel: Arc<AtomicBool>) -> Result<Vec<DiscoveredServer>, String> {
+    let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
+    let receiver = daemon
+        .browse("_fanvault._tcp.local.")
+        .map_err(|e| e.to_string())?;
+
+    let mut deadline = Instant::now() + Duration::from_millis(MDNS_TOTAL_WINDOW_MS);
+    let mut first_found = false;
+    let mut servers = Vec::new();
+    let mut seen_urls = HashSet::new();
+
+    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let poll_timeout = remaining.min(Duration::from_millis(150));
+        match receiver.recv_timeout(poll_timeout) {
+            Ok(ServiceEvent::ServiceResolved(info)) => {
+                let port = info.get_port();
+                let server_id = info
+                    .get_properties()
+                    .get_property_val_str("server_id")
+                    .map(ToOwned::to_owned);
+
+                for addr in info.get_addresses() {
+                    if let std::net::IpAddr::V4(ipv4) = addr {
+                        if ipv4.is_loopback() || ipv4.is_link_local() || ipv4.is_unspecified() {
+                            continue;
+                        }
+                        let host = ipv4.to_string();
+                        let url = format!("http://{host}:{port}");
+                        if seen_urls.insert(url.clone()) {
+                            servers.push(DiscoveredServer {
+                                url,
+                                server_id: server_id.clone(),
+                                host,
+                                port,
+                            });
+                            if !first_found {
+                                first_found = true;
+                                let early_deadline =
+                                    Instant::now() + Duration::from_millis(MDNS_EARLY_EXIT_GRACE_MS);
+                                if early_deadline < deadline {
+                                    deadline = early_deadline;
+                                }
                             }
                         }
                     }
                 }
-                Ok(_) => {}
-                Err(_) => break,
+            }
+            Ok(_) => {}
+            Err(_) => {
+                if receiver.is_disconnected() {
+                    break;
+                }
+                continue;
             }
         }
+    }
 
-        let _ = daemon.shutdown();
-        Ok(servers)
-    })
+    let _ = daemon.shutdown();
+    Ok(servers)
+}
+
+async fn scan_lan_subnet(port: u16, cancel: Arc<AtomicBool>) -> Vec<DiscoveredServer> {
+    let Some(local_ip) = detect_local_private_ipv4() else {
+        return Vec::new();
+    };
+
+    let [a, b, c, self_octet] = local_ip.octets();
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(SUBNET_CONNECT_TIMEOUT_MS))
+        .timeout(Duration::from_millis(SUBNET_REQUEST_TIMEOUT_MS))
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let semaphore = Arc::new(Semaphore::new(SUBNET_SCAN_CONCURRENCY));
+    let found = Arc::new(Mutex::new(Vec::<DiscoveredServer>::new()));
+    let found_any = Arc::new(AtomicBool::new(false));
+
+    let mut octets = Vec::with_capacity(254);
+    if (1..=254).contains(&self_octet) {
+        octets.push(self_octet);
+    }
+    for octet in 1u8..=254u8 {
+        if octet != self_octet {
+            octets.push(octet);
+        }
+    }
+
+    let scan_future = async {
+        let mut handles = Vec::with_capacity(octets.len());
+        for octet in octets {
+            if found_any.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let permit = match semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+
+            if found_any.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                drop(permit);
+                break;
+            }
+
+            let client_c = client.clone();
+            let found_c = found.clone();
+            let found_any_c = found_any.clone();
+            let cancel_c = cancel.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                if found_any_c.load(Ordering::Relaxed) || cancel_c.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                let host = format!("{a}.{b}.{c}.{octet}");
+                let base_url = format!("http://{host}:{port}");
+                let health_url = format!("{base_url}/v1/health");
+
+                let resp = match client_c.get(&health_url).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    _ => return,
+                };
+
+                let body = match resp.text().await {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+
+                let parsed: HealthResponse = match serde_json::from_str(&body) {
+                    Ok(p) => p,
+                    Err(_) => return,
+                };
+
+                let server_id = parsed
+                    .data
+                    .and_then(|d| d.server_id)
+                    .filter(|s| !s.trim().is_empty());
+
+                if parsed.success == Some(true) && server_id.is_some() {
+                    let mut guard = found_c.lock().await;
+                    if !guard.iter().any(|s| s.url == base_url) {
+                        guard.push(DiscoveredServer {
+                            url: base_url,
+                            server_id,
+                            host,
+                            port,
+                        });
+                    }
+                    found_any_c.store(true, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(SUBNET_SCAN_MAX_MS), scan_future).await;
+
+    let guard = found.lock().await;
+    guard.clone()
+}
+
+fn merge_and_rank_servers(
+    first: Vec<DiscoveredServer>,
+    second: Vec<DiscoveredServer>,
+) -> Vec<DiscoveredServer> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for item in first.into_iter().chain(second.into_iter()) {
+        if seen.insert(item.url.clone()) {
+            merged.push(item);
+        }
+    }
+    merged.sort_by_key(|s| {
+        let is_private = s
+            .host
+            .parse::<Ipv4Addr>()
+            .map(is_private_lan_ipv4)
+            .unwrap_or(false);
+        (!is_private, s.url.clone())
+    });
+    merged
+}
+
+#[tauri::command]
+pub async fn discover_lan_server() -> Result<Vec<DiscoveredServer>, String> {
+    let mdns_cancel = Arc::new(AtomicBool::new(false));
+    let mdns_cancel_worker = mdns_cancel.clone();
+
+    let mut mdns_handle = tokio::task::spawn_blocking(move || discover_via_mdns(mdns_cancel_worker));
+
+    // Phase 1: Give mDNS a clean 2.2s head start (exits in ~350ms after first hit).
+    match tokio::time::timeout(
+        Duration::from_millis(MDNS_FALLBACK_DELAY_MS),
+        &mut mdns_handle,
+    )
     .await
-    .map_err(|e| e.to_string())?
+    {
+        Ok(Ok(Ok(mdns_servers))) if !mdns_servers.is_empty() => {
+            return Ok(merge_and_rank_servers(mdns_servers, Vec::new()));
+        }
+        Ok(_) => {
+            // mDNS finished early with 0 servers or errored (e.g. multicast blocked):
+            // immediately fall back to concurrent /24 subnet health scan.
+            let subnet_cancel = Arc::new(AtomicBool::new(false));
+            let subnet_servers = scan_lan_subnet(DEFAULT_SERVER_PORT, subnet_cancel).await;
+            return Ok(merge_and_rank_servers(subnet_servers, Vec::new()));
+        }
+        Err(_) => {
+            // Phase 2: mDNS still hasn't resolved after 2.2s — run /24 subnet scan
+            // concurrently while letting mDNS finish its 4.5s window.
+        }
+    }
+
+    let subnet_cancel = Arc::new(AtomicBool::new(false));
+    let subnet_servers = scan_lan_subnet(DEFAULT_SERVER_PORT, subnet_cancel).await;
+
+    if !subnet_servers.is_empty() {
+        mdns_cancel.store(true, Ordering::Relaxed);
+    }
+
+    let mdns_servers = match tokio::time::timeout(Duration::from_millis(2_500), mdns_handle).await {
+        Ok(Ok(Ok(list))) => list,
+        _ => Vec::new(),
+    };
+
+    Ok(merge_and_rank_servers(mdns_servers, subnet_servers))
 }
 
 fn sanitize_name(name: &str) -> String {

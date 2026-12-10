@@ -36,6 +36,7 @@ export interface FileItem {
   id: string;
   folderId: string | null;
   ownerId: string;
+  ownerName?: string;
   name: string;
   mimeType: string;
   mediaKind: MediaKind;
@@ -47,6 +48,9 @@ export interface FileItem {
   height: number | null;
   durationMs: number | null;
   takenAt: number | null;
+  gpsLat: number | null;
+  gpsLon: number | null;
+  lastSeenAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -133,4 +137,7 @@ export interface StorageStats {
   otherCount: number;
   trashBytes: number;
   trashCount: number;
+  diskTotalBytes?: number;
+  diskFreeBytes?: number;
+  diskUsedBytes?: number;
 }

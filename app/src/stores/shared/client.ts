@@ -226,16 +226,18 @@ export async function request<T>(config: AxiosRequestConfig): Promise<APIRespons
 
 export function buildMediaUrl(
   fileId: string,
-  tier: "thumb" | "preview" | "download",
+  tier: "thumb_sm" | "thumb" | "preview" | "download" | "stream",
   options?: { inline?: boolean; baseUrl?: string }
 ): string {
   const base = options?.baseUrl || useNetworkStore.getState().getActiveUrl();
   const token = getAccessToken();
   const params = new URLSearchParams();
+  if (tier === "thumb_sm") params.set("size", "sm");
   if (token) params.set("token", token);
   if (tier === "download" && options?.inline) params.set("inline", "1");
   const qs = params.toString();
-  return `${base}/v1/files/${fileId}/${tier}${qs ? `?${qs}` : ""}`;
+  const endpoint = tier === "thumb_sm" ? "thumb" : tier;
+  return `${base}/v1/files/${fileId}/${endpoint}${qs ? `?${qs}` : ""}`;
 }
 
 export function buildTrashThumbUrl(fileId: string): string {

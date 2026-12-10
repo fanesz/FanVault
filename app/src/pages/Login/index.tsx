@@ -1,7 +1,7 @@
 import type React from "react";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Eye, EyeOff, Loader2, Radar, Server } from "lucide-react";
+import { Eye, EyeOff, Loader2, Radar, RefreshCw, Server, WifiOff } from "lucide-react";
 import { toast } from "sonner";
 import { ConnectionPill } from "@components/ConnectionPill";
 import { ModalSheet } from "@components/ModalSheet";
@@ -23,7 +23,10 @@ export default function LoginPage() {
 
   const localUrl = useNetworkStore((s) => s.localUrl);
   const remoteUrl = useNetworkStore((s) => s.remoteUrl);
+  const mode = useNetworkStore((s) => s.mode);
+  const isAutoDiscovering = useNetworkStore((s) => s.isAutoDiscovering);
   const setEndpoints = useNetworkStore((s) => s.setEndpoints);
+  const probeBestEndpoint = useNetworkStore((s) => s.probeBestEndpoint);
   const discoverLanViaTauri = useNetworkStore((s) => s.discoverLanViaTauri);
 
   const [username, setUsername] = useState("");
@@ -36,6 +39,7 @@ export default function LoginPage() {
   const [scanning, setScanning] = useState(false);
 
   const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const isSearchingLan = scanning || isAutoDiscovering;
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -77,15 +81,26 @@ export default function LoginPage() {
   const handleDiscover = async () => {
     setScanning(true);
     try {
-      const found = await discoverLanViaTauri();
+      const found = await discoverLanViaTauri({ autoApply: true, retryUntilMs: 8000 });
       if (found.length > 0) {
         setDraftLocal(found[0].url);
         toast.success(`Server ditemukan: ${found[0].url}`);
       } else {
-        toast.info("Server lokal tidak ditemukan otomatis");
+        toast.info("Server tidak ditemukan di jaringan lokal");
       }
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleRetryConnect = async () => {
+    if (isTauri) {
+      await handleDiscover();
+      return;
+    }
+    const nextMode = await probeBestEndpoint();
+    if (nextMode === "offline") {
+      toast.info("Server tidak ditemukan");
     }
   };
 
@@ -97,7 +112,7 @@ export default function LoginPage() {
         transition={{ duration: 0.28, ease: IOS_EASE }}
         className="glass-surface w-full max-w-sm rounded-[20px] p-6"
       >
-        <div className="mb-6 flex items-center justify-between">
+        <div className="mb-5 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <img src="/fanvault.svg" alt="FanVault" className="h-11 w-11 rounded-xl" />
             <div>
@@ -119,6 +134,44 @@ export default function LoginPage() {
             <Server className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
+
+        {isSearchingLan ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-4 flex items-center gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2.5 text-xs text-[var(--ink-secondary)]"
+          >
+            <Loader2
+              className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]"
+              strokeWidth={1.8}
+            />
+            <span>Mencari home server di Wi-Fi lokal...</span>
+          </div>
+        ) : mode === "offline" ? (
+          <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-[var(--danger-soft)] bg-[var(--danger-soft)] px-3 py-2.5 text-xs text-[var(--danger)]">
+            <div className="flex min-w-0 items-center gap-2">
+              <WifiOff className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+              <span className="truncate font-medium">Server tidak ditemukan</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleRetryConnect()}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-semibold text-[var(--ink)] shadow-xs transition-colors hover:bg-[var(--bg-subtle)]"
+              >
+                <RefreshCw className="h-3 w-3" strokeWidth={1.8} />
+                <span>Cari ulang</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setServerModalOpen(true)}
+                className="rounded-lg px-2 py-1 text-[11px] font-semibold text-[var(--danger)] underline-offset-2 hover:underline"
+              >
+                Atur
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
           <div>
@@ -189,12 +242,16 @@ export default function LoginPage() {
               {isTauri && (
                 <button
                   type="button"
-                  disabled={scanning}
+                  disabled={isSearchingLan}
                   onClick={() => void handleDiscover()}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)]"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] disabled:opacity-60"
                 >
-                  <Radar className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>{scanning ? "Mencari" : "Cari otomatis"}</span>
+                  {isSearchingLan ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.7} />
+                  ) : (
+                    <Radar className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  )}
+                  <span>{isSearchingLan ? "Mencari..." : "Cari otomatis"}</span>
                 </button>
               )}
             </div>
@@ -202,7 +259,7 @@ export default function LoginPage() {
               type="text"
               value={draftLocal}
               onChange={(e) => setDraftLocal(e.target.value)}
-              placeholder="http://192.168.1.100:3000"
+              placeholder="http://192.168.1.100:7103"
               className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
             />
           </div>

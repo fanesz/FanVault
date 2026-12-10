@@ -1,12 +1,16 @@
-import useSWR, { useSWRConfig } from "swr";
+import useSWR, { unstable_serialize, useSWRConfig } from "swr";
 import type { ApiError } from "@stores/shared";
+import { evictMedia } from "@stores/vault/mediaCache";
 import { vaultKeys } from "@stores/vault/vault.keys";
 import useSWRMutation from "swr/mutation";
 import { adminService } from "./admin.service";
 import type {
+  AdminInsightsMode,
+  AdminInsightsResponse,
   AdminUserItem,
   CreateUserRequest,
   CreateUserResponse,
+  DuplicatesResponse,
   ResetPasswordResponse,
   TrashActionInput,
   TrashActionResult,
@@ -16,6 +20,8 @@ import type {
 export const adminKeys = {
   users: () => ["admin", "users"] as const,
   trash: () => ["admin", "trash"] as const,
+  duplicates: () => ["admin", "duplicates"] as const,
+  insights: (mode: AdminInsightsMode, limit = 100) => ["admin", "insights", mode, limit] as const,
 };
 
 export function useAdminUsers() {
@@ -70,7 +76,10 @@ export function useRestoreTrashMutation() {
       onSuccess: () => {
         void mutate(adminKeys.trash());
         void mutate(
-          (key) => Array.isArray(key) && key[0] === "vault" && key[1] !== "permissions"
+          (key) =>
+            Array.isArray(key) &&
+            ((key[0] === "vault" && key[1] !== "permissions") ||
+              (key[0] === "admin" && (key[1] === "duplicates" || key[1] === "insights")))
         );
       },
     }
@@ -78,10 +87,30 @@ export function useRestoreTrashMutation() {
 }
 
 export function usePurgeTrashMutation() {
-  const { mutate } = useSWRConfig();
+  const { mutate, cache } = useSWRConfig();
   return useSWRMutation<TrashActionResult, ApiError, string, TrashActionInput>(
     "admin/trash-purge",
-    (_k, { arg }) => adminService.purgeTrash(arg),
+    async (_k, { arg }) => {
+      const res = await adminService.purgeTrash(arg);
+      const toEvict = new Set<string>(arg.fileIds);
+      if (arg.folderIds.length > 0) {
+        const deletedFolders = new Set(arg.folderIds);
+        const trashData = cache.get(unstable_serialize(adminKeys.trash()))?.data as
+          | TrashListResponse
+          | undefined;
+        if (trashData?.files) {
+          for (const f of trashData.files) {
+            if (f.folderId && deletedFolders.has(f.folderId)) {
+              toEvict.add(f.id);
+            }
+          }
+        }
+      }
+      if (toEvict.size > 0) {
+        evictMedia(Array.from(toEvict));
+      }
+      return res;
+    },
     {
       onSuccess: () => {
         void mutate(adminKeys.trash());
@@ -92,15 +121,41 @@ export function usePurgeTrashMutation() {
 }
 
 export function useEmptyTrashMutation() {
-  const { mutate } = useSWRConfig();
+  const { mutate, cache } = useSWRConfig();
   return useSWRMutation<TrashActionResult, ApiError, string, void>(
     "admin/trash-empty",
-    () => adminService.emptyTrash(),
+    async () => {
+      const trashData = cache.get(unstable_serialize(adminKeys.trash()))?.data as
+        | TrashListResponse
+        | undefined;
+      const trashedFileIds = trashData?.files?.map((f) => f.id) ?? [];
+      const res = await adminService.emptyTrash();
+      if (trashedFileIds.length > 0) {
+        evictMedia(trashedFileIds);
+      }
+      return res;
+    },
     {
       onSuccess: () => {
         void mutate(adminKeys.trash());
         void mutate(vaultKeys.storage());
       },
+    }
+  );
+}
+
+export function useAdminDuplicates() {
+  return useSWR<DuplicatesResponse, ApiError>(adminKeys.duplicates(), () =>
+    adminService.getDuplicates()
+  );
+}
+
+export function useAdminInsights(mode: AdminInsightsMode, limit = 100) {
+  return useSWR<AdminInsightsResponse, ApiError>(
+    adminKeys.insights(mode, limit),
+    () => adminService.getFileInsights(mode, limit),
+    {
+      keepPreviousData: true,
     }
   );
 }

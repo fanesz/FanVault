@@ -73,3 +73,47 @@ export interface TrashActionResult {
   filesAffected: number;
   foldersAffected: number;
 }
+
+export type AdminInsightsMode = "stale" | "largest";
+
+export interface AdminFileInsight {
+  id: string;
+  folderId: string | null;
+  folderName: string | null;
+  ownerId: string;
+  ownerName: string;
+  name: string;
+  mimeType: string;
+  mediaKind: MediaKind;
+  visibility: ItemVisibility;
+  sizeBytes: number;
+  sha256: string;
+  thumbStatus: ThumbStatus;
+  thumbhash: string | null;
+  width: number | null;
+  height: number | null;
+  createdAt: number;
+  updatedAt: number;
+  lastSeenAt: number | null;
+}
+
+export interface DuplicateGroup {
+  sha256: string;
+  sizeBytes: number;
+  wastedBytes: number;
+  count: number;
+  files: AdminFileInsight[];
+}
+
+export interface DuplicatesResponse {
+  groups: DuplicateGroup[];
+  totalGroups: number;
+  totalDuplicateFiles: number;
+  totalWastedBytes: number;
+}
+
+export interface AdminInsightsResponse {
+  mode: AdminInsightsMode;
+  files: AdminFileInsight[];
+  totalBytes: number;
+}

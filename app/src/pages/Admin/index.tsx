@@ -13,6 +13,7 @@ import {
   useDeleteUserMutation,
   useResetPasswordMutation,
 } from "@stores/index";
+import { motion } from "motion/react";
 
 export default function AdminPage() {
   const navigate = useNavigate();
@@ -126,7 +127,12 @@ export default function AdminPage() {
 
   return (
     <AppShell activeNav="admin" headerContent={headerContent}>
-      <div className="mx-auto max-w-3xl space-y-5">
+      <motion.div
+        initial={{ opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+        className="mx-auto max-w-3xl space-y-5"
+      >
         {/* Create User Form */}
         <section className="glass-surface rounded-2xl p-5">
           <h2 className="mb-3 text-sm font-semibold text-[var(--ink)]">Buat akun baru</h2>
@@ -254,7 +260,7 @@ export default function AdminPage() {
             </div>
           )}
         </section>
-      </div>
+      </motion.div>
     </AppShell>
   );
 }

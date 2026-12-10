@@ -31,11 +31,10 @@ endif
 build-web: ## Build frontend Web/PWA ke ../app/dist
 	cd ../app && bun install && bun run build
 
-up: env ## Build dan jalankan via Docker Compose
+up: env ## Build backend + web dan jalankan via Docker Compose
 	docker compose up -d --build
 
-up-web: env build-web ## Build frontend lalu jalankan via Docker Compose
-	docker compose up -d --build
+up-web: up ## Alias: build backend + web dan jalankan via Docker Compose
 
 down: ## Hentikan Docker Compose
 	docker compose down
