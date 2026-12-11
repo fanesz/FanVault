@@ -66,14 +66,16 @@ interface MediaIdbRecord {
   key: string;
   fileId: string;
   tier: MediaTier;
-  blob: Blob;
+  blob?: Blob;
+  buffer?: ArrayBuffer;
+  mimeType?: string;
   bytes: number;
   lastAccess: number;
 }
 
 const TIER1_LIMITS: Record<MediaTier, number> = {
-  thumb_sm: 800, // 160px WebP ~3 KB each
-  thumb: 300,
+  thumb_sm: 1500, // 160px WebP ~3 KB each
+  thumb: 1200, // 400-600px WebP ~15-25 KB each
   preview: 48,
   original: 12,
 };
@@ -200,7 +202,7 @@ function setTier1(fileId: string, tier: MediaTier, next: Tier1Entry) {
     const evicted = map.get(oldestKey);
     map.delete(oldestKey);
     if (evicted) {
-      revokeIfUnused(evicted.objectUrl);
+      revokeIfUnused(evicted.objectUrl, 5000);
     }
   }
 }
@@ -373,7 +375,10 @@ async function pruneIndexedDb(): Promise<void> {
     }
 
     // 2. Apply LRU count and byte limits to remaining non-expired records
-    let totalBytes = fresh.reduce((sum, r) => sum + (r.bytes || r.blob.size || 0), 0);
+    let totalBytes = fresh.reduce(
+      (sum, r) => sum + (r.bytes || r.buffer?.byteLength || r.blob?.size || 0),
+      0
+    );
     if (fresh.length > IDB_MAX_COUNT || totalBytes > IDB_MAX_BYTES) {
       fresh.sort((a, b) => a.lastAccess - b.lastAccess);
       let remainingCount = fresh.length;
@@ -382,7 +387,7 @@ async function pruneIndexedDb(): Promise<void> {
         if (remainingCount <= IDB_MAX_COUNT && totalBytes <= IDB_MAX_BYTES) break;
         toDelete.add(rec.key);
         remainingCount -= 1;
-        totalBytes -= rec.bytes || rec.blob.size || 0;
+        totalBytes -= rec.bytes || rec.buffer?.byteLength || rec.blob?.size || 0;
       }
     }
 
@@ -407,12 +412,20 @@ async function idbPut(fileId: string, tier: MediaTier, blob: Blob): Promise<void
   const db = await openIdb();
   if (!db) return;
 
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await blob.arrayBuffer();
+  } catch {
+    return;
+  }
+
   const record: MediaIdbRecord = {
     key: `${fileId}:${tier}`,
     fileId,
     tier,
-    blob,
-    bytes: blob.size,
+    buffer,
+    mimeType: blob.type || "image/webp",
+    bytes: buffer.byteLength || blob.size,
     lastAccess: Date.now(),
   };
 
@@ -540,16 +553,21 @@ function startMediaRequest(
 
       if (!forceUpgrade) {
         const rec = await idbGet(`${fileId}:${tier}`);
-        if (rec?.blob) {
-          const objectUrl = URL.createObjectURL(rec.blob);
+        const restoredBlob = rec?.buffer
+          ? new Blob([rec.buffer], { type: rec.mimeType || "image/webp" })
+          : rec?.blob && rec.blob.size > 0
+            ? rec.blob
+            : null;
+        if (restoredBlob && restoredBlob.size > 0) {
+          const objectUrl = URL.createObjectURL(restoredBlob);
           const img = shouldPreDecode ? await preDecodeImage(objectUrl) : undefined;
           setTier1(fileId, tier, {
             objectUrl,
             img,
             isFinal: true,
-            bytes: rec.bytes || rec.blob.size,
+            bytes: rec?.bytes || restoredBlob.size,
           });
-          void idbTouch(rec);
+          if (rec) void idbTouch(rec);
           return objectUrl;
         }
       }
@@ -853,7 +871,10 @@ export async function getMediaCacheStats(): Promise<{ count: number; totalBytes:
       const req = tx.objectStore(IDB_STORE).getAll();
       req.onsuccess = () => {
         const records = (req.result as MediaIdbRecord[] | undefined) ?? [];
-        const totalBytes = records.reduce((sum, r) => sum + (r.bytes || r.blob.size || 0), 0);
+        const totalBytes = records.reduce(
+          (sum, r) => sum + (r.bytes || r.buffer?.byteLength || r.blob?.size || 0),
+          0
+        );
         resolve({ count: records.length, totalBytes });
       };
       req.onerror = () => resolve({ count: 0, totalBytes: 0 });

@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Check, File, FileText, Film } from "lucide-react";
 import { ThumbHashCanvas } from "@components/ThumbHashCanvas";
 import { useLongPress } from "@hooks/useLongPress";
-import { peekMediaUrl, useCachedMedia, type FileItem } from "@stores/index";
+import { buildMediaUrl, evictMedia, peekMediaUrl, useCachedMedia, type FileItem } from "@stores/index";
 import { formatBytes, formatShortDate } from "@utils/format";
 
 interface MediaTileProps {
@@ -50,12 +50,32 @@ export function MediaTile({
   // Instant intermediate fallback from 160px micro-thumb while 400px thumb loads
   const microFallbackUrl =
     isVisual && !useMicroThumb && !primaryThumbUrl ? peekMediaUrl(file.id, "thumb_sm") : null;
-  const thumbUrl = primaryThumbUrl ?? microFallbackUrl;
+  const [directFallbackFileId, setDirectFallbackFileId] = useState<string | null>(null);
+  const useDirectFallback =
+    isVisual &&
+    file.thumbStatus !== "none" &&
+    (directFallbackFileId === file.id || (thumbLoadStatus === "error" && !primaryThumbUrl && !microFallbackUrl));
+  const thumbUrl = useDirectFallback
+    ? buildMediaUrl(file.id, requestedTier)
+    : (primaryThumbUrl ?? microFallbackUrl);
   const effectiveSyncHit = isSyncHit || Boolean(!primaryThumbUrl && microFallbackUrl);
 
   const [decodedUrl, setDecodedUrl] = useState<string | null>(null);
   const showVisualSlot = isVisual && (Boolean(thumbUrl) || file.thumbStatus === "pending");
   const isLoaded = Boolean(thumbUrl && (effectiveSyncHit || decodedUrl === thumbUrl));
+
+  const handleImgRef = (el: HTMLImageElement | null) => {
+    if (el && thumbUrl && el.complete && el.naturalWidth > 0 && decodedUrl !== thumbUrl) {
+      setDecodedUrl(thumbUrl);
+    }
+  };
+
+  const handleImgError = () => {
+    if (!useDirectFallback) {
+      evictMedia([file.id]);
+      setDirectFallbackFileId(file.id);
+    }
+  };
 
   const { handlers: longPressHandlers } = useLongPress({
     delayMs: 380,
@@ -122,12 +142,13 @@ export function MediaTile({
                 )}
                 {thumbUrl && (
                   <img
+                    ref={handleImgRef}
                     src={thumbUrl}
                     alt={file.name}
-                    loading="lazy"
                     decoding="async"
                     draggable={false}
                     onLoad={() => setDecodedUrl(thumbUrl)}
+                    onError={handleImgError}
                     className={`relative h-full w-full object-cover ${
                       effectiveSyncHit ? "opacity-100" : "transition-opacity duration-150"
                     } ${isLoaded ? "opacity-100" : "opacity-0"}`}
@@ -211,12 +232,13 @@ export function MediaTile({
           )}
           {thumbUrl && (
             <img
+              ref={handleImgRef}
               src={thumbUrl}
               alt={file.name}
-              loading="lazy"
               decoding="async"
               draggable={false}
               onLoad={() => setDecodedUrl(thumbUrl)}
+              onError={handleImgError}
               className={`relative h-full w-full object-cover ${
                 effectiveSyncHit ? "opacity-100" : "transition-opacity duration-150"
               } ${isLoaded ? "opacity-100" : "opacity-0"}`}
