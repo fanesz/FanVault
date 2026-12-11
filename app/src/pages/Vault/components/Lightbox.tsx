@@ -508,10 +508,26 @@ export function Lightbox({
     previewUrl && !failedForActive.includes(previewUrl) ? previewUrl : null;
   const usableThumbUrl =
     thumbFallbackUrl && !failedForActive.includes(thumbFallbackUrl) ? thumbFallbackUrl : null;
-  const displayUrl = usableOriginalUrl ?? usablePreviewUrl ?? usableThumbUrl;
   const allFetchedFailed = Boolean(
     previewStatus === "error" && (!shouldLoadOriginal || originalStatus === "error")
   );
+  // Last-resort direct <img> URL fallback (bypasses XHR/fetch blob completely if browser aborts XHR)
+  const directPreviewUrl =
+    isImage && activeFile && allFetchedFailed ? buildMediaUrl(activeFile.id, "preview") : null;
+  const directOriginalUrl =
+    isImage && activeFile && allFetchedFailed && canLoadOriginal
+      ? buildMediaUrl(activeFile.id, "download", { inline: true })
+      : null;
+  const usableDirectPreviewUrl =
+    directPreviewUrl && !failedForActive.includes(directPreviewUrl) ? directPreviewUrl : null;
+  const usableDirectOriginalUrl =
+    directOriginalUrl && !failedForActive.includes(directOriginalUrl) ? directOriginalUrl : null;
+  const displayUrl =
+    usableOriginalUrl ??
+    usablePreviewUrl ??
+    usableThumbUrl ??
+    usableDirectPreviewUrl ??
+    usableDirectOriginalUrl;
   const allRenderedFailed = Boolean(
     failedForActive.length > 0 &&
       !displayUrl &&

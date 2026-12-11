@@ -1,5 +1,5 @@
 const SHARE_CACHE_NAME = "fanvault-share-inbox";
-const SHELL_CACHE_NAME = "fanvault-pwa-shell-v1";
+const SHELL_CACHE_NAME = "fanvault-pwa-shell-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -28,6 +28,9 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
+  if (url.pathname.startsWith("/v1/")) {
+    return;
+  }
 
   // 1. Handle PWA Web Share Target POSTs
   if (event.request.method === "POST" && url.pathname === "/share-target") {

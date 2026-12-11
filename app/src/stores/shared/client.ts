@@ -221,7 +221,12 @@ apiClient.interceptors.response.use(
     const originalRequest = error.config as RetryRequestConfig | undefined;
 
     // Silent failover from LAN to Internet when connection drops (e.g. left home Wi-Fi)
-    if (!error.response && originalRequest && !originalRequest._failoverRetried) {
+    if (
+      !error.response &&
+      error.code !== "ERR_CANCELED" &&
+      originalRequest &&
+      !originalRequest._failoverRetried
+    ) {
       const switched = useNetworkStore.getState().failoverToRemote();
       if (switched) {
         originalRequest._failoverRetried = true;

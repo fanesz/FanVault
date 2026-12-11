@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { apiClient } from "@stores/shared";
+import { useNetworkStore } from "@stores/network/network.store";
+import { apiClient, getAccessToken } from "@stores/shared";
 
 export type MediaTier = "thumb_sm" | "thumb" | "preview" | "original";
 export type MediaVariant = MediaTier;
@@ -495,6 +496,15 @@ function requestMedia(
     if (active.subscribers > 0 || active.state === "done") return;
 
     // Last subscriber gone: detach so new requesters start fresh, then cancel.
+    // Never abort active preview/original requests (user explicitly opened them; aborting on
+    // transient React re-renders causes Firefox NS_BINDING_ABORTED).
+    if (tier === "preview" || tier === "original") {
+      if (active.dequeue) {
+        if (inflight.get(active.key) === active) inflight.delete(active.key);
+        active.dequeue();
+      }
+      return;
+    }
     if (inflight.get(active.key) === active) inflight.delete(active.key);
     if (active.dequeue) {
       active.dequeue();
@@ -551,39 +561,94 @@ function startMediaRequest(
       if (!slotHeld || isCancelled()) return null;
       request.state = "active";
 
-      const signal = request.controller.signal;
-      const res =
-        tier === "original"
-          ? await apiClient.get<Blob>(`/v1/files/${fileId}/download`, {
-            params: { inline: 1 },
-            responseType: "blob",
-            signal,
-          })
-          : tier === "thumb_sm"
-            ? await apiClient.get<Blob>(`/v1/files/${fileId}/thumb`, {
-              params: { size: "sm" },
+      const signal =
+        tier === "preview" || tier === "original" ? undefined : request.controller.signal;
+      let blob: Blob | null = null;
+      let isFinal = tier === "original";
+
+      const fetchViaNativeFallback = async (): Promise<{ blob: Blob; isFinal: boolean } | null> => {
+        if (typeof fetch !== "function") return null;
+        const base = useNetworkStore.getState().getActiveUrl().replace(/\/+$/, "");
+        const token = getAccessToken();
+        const url =
+          tier === "original"
+            ? `${base}/v1/files/${fileId}/download?inline=1`
+            : tier === "thumb_sm"
+              ? `${base}/v1/files/${fileId}/thumb?size=sm`
+              : `${base}/v1/files/${fileId}/${tier}`;
+        const headers: Record<string, string> = {
+          Accept: "image/*,*/*;q=0.8",
+        };
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+        const resp = await fetch(url, {
+          method: "GET",
+          headers,
+          cache: "no-store",
+          signal,
+        });
+        if (!resp.ok) return null;
+        const b = await resp.blob();
+        if (!b || b.size === 0) return null;
+        const variantHeader = (resp.headers.get("x-fanvault-variant") ?? "").toLowerCase();
+        const cacheControl = (resp.headers.get("cache-control") ?? "").toLowerCase();
+        return {
+          blob: b,
+          isFinal: tier === "original" || variantHeader === "ready" || cacheControl.includes("immutable"),
+        };
+      };
+
+      try {
+        const res =
+          tier === "original"
+            ? await apiClient.get<Blob>(`/v1/files/${fileId}/download`, {
+              params: { inline: 1 },
+              headers: { Accept: "image/*,*/*;q=0.8" },
               responseType: "blob",
               signal,
             })
-            : await apiClient.get<Blob>(`/v1/files/${fileId}/${tier}`, {
-              responseType: "blob",
-              signal,
-            });
-      const blob = res.data;
-      if (!(blob instanceof Blob) || blob.size === 0) {
-        return null;
+            : tier === "thumb_sm"
+              ? await apiClient.get<Blob>(`/v1/files/${fileId}/thumb`, {
+                params: { size: "sm" },
+                headers: { Accept: "image/*,*/*;q=0.8" },
+                responseType: "blob",
+                signal,
+              })
+              : await apiClient.get<Blob>(`/v1/files/${fileId}/${tier}`, {
+                headers: { Accept: "image/*,*/*;q=0.8" },
+                responseType: "blob",
+                signal,
+              });
+        const candidate = res.data;
+        if (candidate instanceof Blob && candidate.size > 0) {
+          blob = candidate;
+          if (tier !== "original") {
+            const headersObj = (res.headers ?? {}) as Record<string, unknown> & {
+              get?: (name: string) => unknown;
+            };
+            const variantHeader = readHeaderValue(headersObj, "x-fanvault-variant");
+            const cacheControl = readHeaderValue(headersObj, "cache-control");
+            isFinal = variantHeader === "ready" || cacheControl.includes("immutable");
+          }
+        }
+      } catch (err) {
+        // Fallback to native fetch (cache: no-store) when XHR aborts / fails without HTTP status
+        // (e.g. Firefox NS_BINDING_ABORTED on cached immutable XHR blobs)
+        const hasStatus = Boolean(
+          err && typeof err === "object" && "status" in err && typeof (err as { status?: unknown }).status === "number"
+        );
+        if (!hasStatus && !signal?.aborted) {
+          const fallback = await fetchViaNativeFallback().catch(() => null);
+          if (fallback) {
+            blob = fallback.blob;
+            isFinal = fallback.isFinal;
+          }
+        }
       }
 
-      let isFinal: boolean;
-      if (tier === "original") {
-        isFinal = true;
-      } else {
-        const headersObj = (res.headers ?? {}) as Record<string, unknown> & {
-          get?: (name: string) => unknown;
-        };
-        const variantHeader = readHeaderValue(headersObj, "x-fanvault-variant");
-        const cacheControl = readHeaderValue(headersObj, "cache-control");
-        isFinal = variantHeader === "ready" || cacheControl.includes("immutable");
+      if (!(blob instanceof Blob) || blob.size === 0) {
+        return null;
       }
 
       const objectUrl = URL.createObjectURL(blob);
