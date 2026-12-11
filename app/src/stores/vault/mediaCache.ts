@@ -9,6 +9,8 @@ const ALL_TIERS: readonly MediaTier[] = ["thumb_sm", "thumb", "preview", "origin
 const RENDERABLE_ORIGINAL_MIMES = new Set([
   "image/jpeg",
   "image/jpg",
+  "image/jfif",
+  "image/pjpeg",
   "image/png",
   "image/webp",
   "image/gif",
@@ -20,6 +22,9 @@ const RENDERABLE_ORIGINAL_MIMES = new Set([
 const RENDERABLE_ORIGINAL_EXTS = new Set([
   ".jpg",
   ".jpeg",
+  ".jfif",
+  ".pjpeg",
+  ".pjp",
   ".png",
   ".webp",
   ".gif",
@@ -520,7 +525,8 @@ function startMediaRequest(
   request.promise = (async (): Promise<string | null> => {
     let slotHeld = false;
     try {
-      const shouldPreDecode = tier === "preview" || tier === "original";
+      const isCompactMobile = typeof window !== "undefined" && window.innerWidth < 768;
+      const shouldPreDecode = tier === "preview" || (tier === "original" && !isCompactMobile);
 
       if (!forceUpgrade) {
         const rec = await idbGet(`${fileId}:${tier}`);

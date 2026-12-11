@@ -2651,10 +2651,10 @@ export default function VaultPage() {
               toggleSelectFolder(folder);
             }}
             aria-label={`Pilih folder ${folder.name}`}
-            className={`absolute left-1 top-1 z-10 h-6 w-6 items-center justify-center rounded-full transition-opacity sm:static sm:flex sm:h-8 sm:w-8 ${
+            className={`absolute left-1 top-1 z-10 h-6 w-6 items-center justify-center rounded-full transition-opacity sm:static sm:h-8 sm:w-8 ${
               selected || selectionMode
                 ? "flex opacity-100"
-                : "hidden sm:opacity-0 sm:group-hover:opacity-100"
+                : "hidden opacity-0 group-hover:opacity-100 [@media(hover:hover)]:sm:flex"
             }`}
           >
             <span

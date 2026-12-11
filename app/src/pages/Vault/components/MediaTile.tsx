@@ -59,7 +59,7 @@ export function MediaTile({
 
   const { handlers: longPressHandlers } = useLongPress({
     delayMs: 380,
-    moveThresholdPx: 6,
+    moveThresholdPx: 12,
     onLongPress: () => {
       if (!selectionMode) {
         onEnterSelectMode(file);
@@ -163,10 +163,10 @@ export function MediaTile({
           onPointerUp={stopBubble}
           onClick={handleCheckboxClick}
           aria-label={`Pilih ${file.name}`}
-          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-opacity ${
+          className={`h-8 w-8 shrink-0 items-center justify-center rounded-full transition-opacity ${
             selectionMode || selected
-              ? "opacity-100"
-              : "opacity-0 group-hover:opacity-100"
+              ? "flex opacity-100"
+              : "hidden opacity-0 group-hover:opacity-100 [@media(hover:hover)]:flex"
           }`}
         >
           <span
@@ -281,7 +281,7 @@ export function MediaTile({
         </div>
       )}
 
-      {/* Selection check indicator (stops pointerdown, pointerup, and click so it never opens lightbox) */}
+      {/* Selection check indicator (desktop hover only; mobile uses long-press to enter select mode) */}
       {(!isDense || selectionMode || selected) && (
         <button
           type="button"
@@ -289,12 +289,12 @@ export function MediaTile({
           onPointerUp={stopBubble}
           onClick={handleCheckboxClick}
           aria-label={`Pilih ${file.name}`}
-          className={`absolute z-10 flex items-center justify-center rounded-full transition-opacity duration-150 ${
+          className={`absolute z-10 items-center justify-center rounded-full transition-opacity duration-150 ${
             isDense ? "right-1 top-1 h-6 w-6" : "right-1.5 top-1.5 h-8 w-8"
           } ${
             selected || selectionMode
-              ? "opacity-100"
-              : "opacity-0 group-hover:opacity-100"
+              ? "flex opacity-100"
+              : "hidden opacity-0 group-hover:opacity-100 [@media(hover:hover)]:flex"
           }`}
         >
           <span

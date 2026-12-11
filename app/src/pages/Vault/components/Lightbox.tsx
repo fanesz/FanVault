@@ -60,6 +60,7 @@ const WHEEL_ZOOM_FACTOR = 1.25;
 const BUTTON_ZOOM_FACTOR = 1.35;
 const DOUBLE_CLICK_ZOOM = 2.5;
 const AUTO_ORIGINAL_MAX_BYTES = 40 * 1024 * 1024;
+const AUTO_ORIGINAL_MAX_BYTES_MOBILE = 8 * 1024 * 1024;
 const GESTURE_LOCK_PX = 10;
 const SWIPE_NAV_THRESHOLD_PX = 56;
 const SWIPE_FLICK_MIN_PX = 28;
@@ -80,6 +81,8 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
   const isPresent = useIsPresent();
   const [mode, setMode] = useState<VideoPlaybackMode>("original");
   const [transcoding, setTranscoding] = useState(false);
+  const [loadingVideo, setLoadingVideo] = useState(true);
+  const [errorReason, setErrorReason] = useState<string | null>(null);
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
   const [attemptKey, setAttemptKey] = useState(0);
 
@@ -151,6 +154,7 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
 
     let cancelled = false;
     setVideoSrc(null);
+    setLoadingVideo(true);
 
     void ensureFreshAccessToken().then((freshToken) => {
       if (cancelled) return;
@@ -188,6 +192,8 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
     tokenRetriedRef.current = false;
     setMode("original");
     setTranscoding(false);
+    setLoadingVideo(true);
+    setErrorReason(null);
     setAttemptKey((k) => k + 1);
   };
 
@@ -202,11 +208,14 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
         </div>
         <div>
           <p className="text-base font-semibold text-white">
-            Format video ini belum didukung pemutar bawaan
+            Video gagal diputar
           </p>
           <p className="mt-1.5 text-xs tabular-nums text-white/65">
             {file.name} • {formatBytes(file.sizeBytes)}
           </p>
+          {errorReason && (
+            <p className="mt-1 text-[11px] text-white/50">{errorReason}</p>
+          )}
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2.5">
           <button
@@ -244,12 +253,17 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
           controls
           autoPlay
           playsInline
+          onLoadedMetadata={() => {
+            setLoadingVideo(false);
+          }}
           onResize={(e) => {
             if (e.currentTarget.videoWidth > 0) {
               clearBlankCheckTimer();
+              setLoadingVideo(false);
             }
           }}
           onPlaying={(e) => {
+            setLoadingVideo(false);
             if (mode === "stream") {
               setTranscoding(false);
             } else if (mode === "original") {
@@ -261,6 +275,7 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
             }
           }}
           onCanPlay={(e) => {
+            setLoadingVideo(false);
             if (e.currentTarget.videoWidth > 0) {
               clearBlankCheckTimer();
             }
@@ -268,8 +283,17 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
               setTranscoding(false);
             }
           }}
-          onError={() => {
+          onError={(e) => {
             clearBlankCheckTimer();
+            const mediaErr = e.currentTarget.error;
+            const reasonText =
+              mediaErr?.code === 2
+                ? "Koneksi ke server terputus saat memuat video"
+                : mediaErr?.code === 3
+                  ? "Codec video tidak dapat didekode perangkat"
+                  : mediaErr?.code === 4
+                    ? "Format atau sumber video tidak didukung / ditolak server"
+                    : "Gagal memuat stream video";
             if (mode === "original") {
               if (!tokenRetriedRef.current) {
                 tokenRetriedRef.current = true;
@@ -285,8 +309,10 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
               }
               switchToStream();
             } else if (mode === "stream") {
+              setErrorReason(reasonText);
               setMode("unsupported");
               setTranscoding(false);
+              setLoadingVideo(false);
             }
           }}
           className="max-h-[82vh] max-w-[94vw] rounded-xl bg-black"
@@ -294,6 +320,11 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
       ) : (
         <div className="flex h-48 w-64 items-center justify-center rounded-xl bg-black/60">
           <Loader2 className="h-6 w-6 animate-spin text-white/75" strokeWidth={2} />
+        </div>
+      )}
+      {videoSrc && loadingVideo && !(mode === "stream" && transcoding) && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/30">
+          <Loader2 className="h-7 w-7 animate-spin text-white/85" strokeWidth={2} />
         </div>
       )}
       {mode === "stream" && transcoding && (
@@ -367,6 +398,10 @@ export function Lightbox({
     count: number;
     resetting: boolean;
   }>({ fileId: "", count: 0, resetting: false });
+  const [failedImgState, setFailedImgState] = useState<{
+    fileId: string;
+    urls: string[];
+  }>({ fileId: "", urls: [] });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -430,6 +465,11 @@ export function Lightbox({
   const hasPrev = index > 0;
   const hasNext = index >= 0 && index < files.length - 1;
 
+  const isCompactViewport =
+    typeof window !== "undefined" && window.innerWidth < 768;
+  const autoOriginalMaxBytes = isCompactViewport
+    ? AUTO_ORIGINAL_MAX_BYTES_MOBILE
+    : AUTO_ORIGINAL_MAX_BYTES;
   const isImage = activeFile?.mediaKind === "image";
   const canLoadOriginal = Boolean(
     isImage && activeFile && isBrowserRenderableOriginal(activeFile.mimeType, activeFile.name)
@@ -439,7 +479,7 @@ export function Lightbox({
   const shouldLoadOriginal = Boolean(
     canLoadOriginal &&
       activeFile &&
-      (activeFile.sizeBytes <= AUTO_ORIGINAL_MAX_BYTES || zoom > 1.05 || Boolean(warmOriginalUrl))
+      (activeFile.sizeBytes <= autoOriginalMaxBytes || zoom > 1.05 || Boolean(warmOriginalUrl))
   );
 
   const imageRetrying = Boolean(
@@ -460,18 +500,31 @@ export function Lightbox({
     isImage && activeFile
       ? (peekMediaUrl(activeFile.id, "thumb") ?? peekMediaUrl(activeFile.id, "thumb_sm"))
       : null;
-  const displayUrl = originalUrl ?? previewUrl ?? thumbFallbackUrl;
-  const imageFailed = Boolean(
-    isImage &&
-      activeFile &&
-      !imageRetrying &&
+  const failedForActive =
+    activeFile && failedImgState.fileId === activeFile.id ? failedImgState.urls : [];
+  const usableOriginalUrl =
+    originalUrl && !failedForActive.includes(originalUrl) ? originalUrl : null;
+  const usablePreviewUrl =
+    previewUrl && !failedForActive.includes(previewUrl) ? previewUrl : null;
+  const usableThumbUrl =
+    thumbFallbackUrl && !failedForActive.includes(thumbFallbackUrl) ? thumbFallbackUrl : null;
+  const displayUrl = usableOriginalUrl ?? usablePreviewUrl ?? usableThumbUrl;
+  const allFetchedFailed = Boolean(
+    previewStatus === "error" && (!shouldLoadOriginal || originalStatus === "error")
+  );
+  const allRenderedFailed = Boolean(
+    failedForActive.length > 0 &&
       !displayUrl &&
-      previewStatus === "error" &&
-      (!shouldLoadOriginal || originalStatus === "error")
+      previewStatus !== "loading" &&
+      (!shouldLoadOriginal || originalStatus !== "loading")
+  );
+  const imageFailed = Boolean(
+    isImage && activeFile && !imageRetrying && !displayUrl && (allFetchedFailed || allRenderedFailed)
   );
 
   const handleRetryImage = useCallback(() => {
     if (!activeFile) return;
+    setFailedImgState({ fileId: activeFile.id, urls: [] });
     setImageRetryState((prev) => ({
       fileId: activeFile.id,
       count: prev.fileId === activeFile.id ? prev.count + 1 : 1,
@@ -1682,8 +1735,19 @@ export function Lightbox({
                             data-lightbox-media="true"
                             src={displayUrl}
                             alt={activeFile.name}
-                            decoding="sync"
+                            decoding="async"
                             draggable={false}
+                            onError={() => {
+                              const brokenUrl = displayUrl;
+                              if (!brokenUrl) return;
+                              setFailedImgState((prev) => {
+                                if (prev.fileId !== activeFile.id) {
+                                  return { fileId: activeFile.id, urls: [brokenUrl] };
+                                }
+                                if (prev.urls.includes(brokenUrl)) return prev;
+                                return { fileId: activeFile.id, urls: [...prev.urls, brokenUrl] };
+                              });
+                            }}
                             onLoad={(e) => {
                               const nw = e.currentTarget.naturalWidth;
                               const nh = e.currentTarget.naturalHeight;
