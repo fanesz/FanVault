@@ -19,6 +19,11 @@ export function PwaInstallGuideModal({
   onClose,
 }: PwaInstallGuideModalProps) {
   const isIos = platform === "ios";
+  const isFirefoxAndroid =
+    !isIos &&
+    typeof navigator !== "undefined" &&
+    /Android/i.test(navigator.userAgent || "") &&
+    /Firefox/i.test(navigator.userAgent || "");
 
   return (
     <ModalSheet
@@ -78,6 +83,36 @@ export function PwaInstallGuideModal({
               <div className="min-w-0 flex-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
                 Ketuk <strong className="text-[var(--ink)]">Tambah</strong> di pojok kanan atas.
                 Ikon FanVault akan langsung muncul di layar utama HP Anda.
+              </div>
+            </li>
+          </ol>
+        ) : isFirefoxAndroid ? (
+          <ol className="space-y-2.5 text-sm text-[var(--ink)]">
+            <li className="flex items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-xs font-semibold text-[var(--accent)]">
+                1
+              </span>
+              <div className="min-w-0 flex-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                Ketuk menu{" "}
+                <span className="inline-flex items-center gap-0.5 rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-semibold text-[var(--ink)]">
+                  <MoreVertical className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={2} />
+                  Titik tiga
+                </span>{" "}
+                di bilah alamat Firefox, lalu pilih <strong className="text-[var(--ink)]">Instal</strong>{" "}
+                atau <strong className="text-[var(--ink)]">Tambahkan ke layar beranda</strong>.
+              </div>
+            </li>
+            <li className="flex items-start gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] p-3">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-xs font-semibold text-[var(--accent)]">
+                2
+              </span>
+              <div className="min-w-0 flex-1 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                Khusus HP <strong className="text-[var(--ink)]">Xiaomi / MIUI / HyperOS</strong>: jika
+                ikon tidak muncul di beranda, buka{" "}
+                <strong className="text-[var(--ink)]">
+                  Info Aplikasi Firefox → Izin lainnya → Pintasan layar utama
+                </strong>{" "}
+                lalu pilih <strong className="text-[var(--ink)]">Selalu izinkan</strong>.
               </div>
             </li>
           </ol>

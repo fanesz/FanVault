@@ -206,7 +206,7 @@ export function AppShell({
     ) : null;
 
   return (
-    <div className="flex min-h-screen w-full text-[var(--ink)]">
+    <div className="flex min-h-dvh w-full text-[var(--ink)]">
       {/* Desktop Frosted Glass Sidebar */}
       <aside
         className={`glass-sidebar sticky top-0 hidden h-screen shrink-0 flex-col justify-between py-4 transition-[width] duration-200 ease-out lg:flex ${
@@ -782,7 +782,7 @@ export function AppShell({
       </AnimatePresence>
 
       {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-dvh min-w-0 flex-1 flex-col">
         <header className="glass-bar sticky top-0 z-30 pt-[env(safe-area-inset-top)]">
           <div className="flex items-center">
             <div className="-mr-2 shrink-0 pl-3 sm:pl-4 lg:hidden">
@@ -801,47 +801,46 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-32 pt-4 sm:px-6 lg:pb-24">
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-6 pt-4 sm:px-6 lg:pb-24">
           {children}
         </main>
-      </div>
 
-      {/* Mobile / Tablet Floating iOS Bottom Tab Bar */}
-      {!hideMobileTabBar && (
-        <nav
-          aria-label="Navigasi utama"
-          className="fixed inset-x-0 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-30 mx-auto w-[calc(100%-1.5rem)] max-w-md lg:hidden"
-        >
-          <div className="glass-dock grid grid-cols-4 gap-1 rounded-2xl p-1.5">
-            {LIBRARY_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeNav === item.id;
-              const canDropScope = item.id === "public" || item.id === "private";
-              const isDropHover = activeDropScope === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-drop-scope={canDropScope ? item.id : undefined}
-                  onClick={() => handleLibraryClick(item.id)}
-                  className={`flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[11px] font-medium transition-colors ${
-                    isDropHover
-                      ? "bg-[var(--accent)] text-white shadow-xs ring-2 ring-[var(--accent)]/40"
-                      : isDraggingInternal && canDropScope
-                        ? "border border-dashed border-[var(--accent)]/55 text-[var(--ink)]"
-                        : active
-                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                          : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                  }`}
-                >
-                  <Icon className="h-4 w-4" strokeWidth={1.7} />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+        {/* Mobile / Tablet Floating Bottom Tab Bar (sticky prevents Firefox Android dynamic-toolbar fixed gap) */}
+        {!hideMobileTabBar && (
+          <div className="pointer-events-none sticky bottom-0 z-30 mt-auto px-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-2 lg:hidden">
+            <nav aria-label="Navigasi utama" className="pointer-events-auto mx-auto w-full max-w-md">
+              <div className="glass-dock grid grid-cols-4 gap-1 rounded-2xl p-1.5">
+                {LIBRARY_ITEMS.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeNav === item.id;
+                  const canDropScope = item.id === "public" || item.id === "private";
+                  const isDropHover = activeDropScope === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-drop-scope={canDropScope ? item.id : undefined}
+                      onClick={() => handleLibraryClick(item.id)}
+                      className={`flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[11px] font-medium transition-colors ${
+                        isDropHover
+                          ? "bg-[var(--accent)] text-white shadow-xs ring-2 ring-[var(--accent)]/40"
+                          : isDraggingInternal && canDropScope
+                            ? "border border-dashed border-[var(--accent)]/55 text-[var(--ink)]"
+                            : active
+                              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                      }`}
+                    >
+                      <Icon className="h-4 w-4" strokeWidth={1.7} />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
           </div>
-        </nav>
-      )}
+        )}
+      </div>
     </div>
   );
 }

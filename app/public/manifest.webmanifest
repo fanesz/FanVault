@@ -1,17 +1,15 @@
 {
+  "id": "/",
   "name": "FanVault",
   "short_name": "FanVault",
+  "description": "Galeri foto, video, dan penyimpanan pribadi keluarga.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#F2F2F7",
-  "theme_color": "#007AFF",
+  "orientation": "any",
+  "background_color": "#eef1f6",
+  "theme_color": "#007aff",
   "icons": [
-    {
-      "src": "/fanvault.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
-    },
     {
       "src": "/icon-192.png",
       "sizes": "192x192",

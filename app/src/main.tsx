@@ -9,7 +9,9 @@ if (
   !("__TAURI_INTERNALS__" in window)
 ) {
   window.addEventListener("load", () => {
-    void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    void navigator.serviceWorker
+      .register("/sw.js", { scope: "/", updateViaCache: "none" })
+      .catch(() => undefined);
   });
 }
 
