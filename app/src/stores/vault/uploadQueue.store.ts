@@ -1,10 +1,13 @@
 import { create } from "zustand";
 import { getApiErrorMessage } from "@stores/shared";
+import { ensureFreshAccessToken } from "@stores/shared/client";
 import { seedFromUploadedFile } from "./mediaCache";
 import { isMobileUploadProfile, vaultService } from "./vault.service";
 import type { ItemVisibility, MediaKind } from "./vault.types";
 
 const MAX_INLINE_PREVIEW_BYTES = 12 * 1024 * 1024; // 12 MB
+const BULK_LOW_MEMORY_THRESHOLD = 8;
+const REVALIDATE_THROTTLE_MS = 4_000;
 
 const IMAGE_EXTENSIONS = new Set([
   ".jpg",
@@ -113,7 +116,7 @@ function revokePreviewUrl(url?: string): void {
 
 export interface UploadTaskItem {
   id: string;
-  file: File;
+  file?: File;
   folderId: string | null;
   visibility: ItemVisibility;
   name: string;
@@ -140,105 +143,167 @@ interface UploadQueueState {
 }
 
 let uidCounter = 0;
+let activePumpPromise: Promise<void> | null = null;
+let latestOnAnyFinished: (() => void) | undefined;
+let lastRevalidateAt = 0;
+let finishedSinceRevalidate = 0;
+let clearDoneTimer: number | null = null;
 
-async function processTasks(
-  targetTasks: UploadTaskItem[],
+function maybeThrottledRevalidate(force = false) {
+  if (!latestOnAnyFinished) return;
+  if (!force) {
+    const now = Date.now();
+    if (now - lastRevalidateAt < REVALIDATE_THROTTLE_MS && finishedSinceRevalidate < 10) {
+      return;
+    }
+  }
+  if (finishedSinceRevalidate === 0 && !force) return;
+  lastRevalidateAt = Date.now();
+  finishedSinceRevalidate = 0;
+  latestOnAnyFinished();
+}
+
+function scheduleClearCompleted(
   set: (fn: (state: UploadQueueState) => Partial<UploadQueueState>) => void,
-  get: () => UploadQueueState,
-  onAnyFinished?: () => void
+  get: () => UploadQueueState
 ) {
-  if (targetTasks.length === 0) return;
+  if (clearDoneTimer !== null) {
+    window.clearTimeout(clearDoneTimer);
+    clearDoneTimer = null;
+  }
+  clearDoneTimer = window.setTimeout(() => {
+    clearDoneTimer = null;
+    const current = get().tasks;
+    if (current.length > 0 && current.every((t) => t.status === "done")) {
+      for (const t of current) {
+        revokePreviewUrl(t.previewUrl);
+      }
+      set(() => ({ tasks: [], isExpanded: false }));
+    }
+  }, 2600);
+}
 
-  let cursor = 0;
-  // Mobile WebViews: one file at a time to avoid renderer OOM crashes on video uploads
-  const concurrency = Math.min(isMobileUploadProfile() ? 1 : 3, targetTasks.length);
+function ensurePumpRunning(
+  set: (fn: (state: UploadQueueState) => Partial<UploadQueueState>) => void,
+  get: () => UploadQueueState
+): Promise<void> {
+  if (activePumpPromise) {
+    return activePumpPromise;
+  }
 
-  const runWorker = async () => {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= targetTasks.length) break;
+  activePumpPromise = (async () => {
+    const mobile = isMobileUploadProfile();
+    const concurrency = mobile ? 1 : 3;
 
-      const task = targetTasks[idx];
+    // Ensure token is fresh once before starting a bulk upload batch
+    await ensureFreshAccessToken().catch(() => null);
 
+    const claimNextTask = (): UploadTaskItem | null => {
+      const next = get().tasks.find((t) => t.status === "queued" && t.file);
+      if (!next) return null;
       set((state) => ({
         tasks: state.tasks.map((t) =>
-          t.id === task.id
+          t.id === next.id
             ? { ...t, status: "uploading", progress: 2, error: undefined }
             : t
         ),
       }));
+      return next;
+    };
 
-      try {
-        const uploaded = await vaultService.uploadFileSmart(
-          task.file,
-          task.folderId,
-          task.visibility,
-          (percent) => {
-            set((state) => ({
-              tasks: state.tasks.map((t) => (t.id === task.id ? { ...t, progress: percent } : t)),
-            }));
-          }
-        );
+    const runWorker = async () => {
+      while (true) {
+        const task = claimNextTask();
+        if (!task || !task.file) break;
 
-        if (uploaded?.id) {
-          seedFromUploadedFile(uploaded.id, task.file);
-        }
+        const lowMemoryMode =
+          mobile || get().tasks.length > BULK_LOW_MEMORY_THRESHOLD;
 
-        const finishedPreviewUrl = get().tasks.find((t) => t.id === task.id)?.previewUrl;
-        set((state) => ({
-          tasks: state.tasks.map((t) =>
-            t.id === task.id ? { ...t, status: "done", progress: 100 } : t
-          ),
-        }));
-        if (finishedPreviewUrl) {
-          window.setTimeout(() => {
-            const currentTask = get().tasks.find((t) => t.id === task.id);
-            if (currentTask && currentTask.previewUrl === finishedPreviewUrl) {
+        let lastReportedProgress = 2;
+        try {
+          const uploaded = await vaultService.uploadFileSmart(
+            task.file,
+            task.folderId,
+            task.visibility,
+            (percent) => {
+              // Avoid spamming Zustand re-renders on tiny 1% ticks during large batches
+              if (percent < 99 && percent - lastReportedProgress < 5) return;
+              lastReportedProgress = percent;
               set((state) => ({
                 tasks: state.tasks.map((t) =>
-                  t.id === task.id && t.previewUrl === finishedPreviewUrl
-                    ? { ...t, previewUrl: undefined }
-                    : t
+                  t.id === task.id ? { ...t, progress: percent } : t
                 ),
               }));
-              revokePreviewUrl(finishedPreviewUrl);
             }
-          }, 600);
+          );
+
+          // On mobile / bulk batches, skip heavy client-side bitmap decode & IndexedDB seeding
+          // so iOS Safari/PWA WebContent never hits OOM or storage quota pressure.
+          if (uploaded?.id && !lowMemoryMode) {
+            seedFromUploadedFile(uploaded.id, task.file);
+          }
+
+          const finishedPreviewUrl = get().tasks.find((t) => t.id === task.id)?.previewUrl;
+          // Immediately drop the File reference once uploaded so the browser can reclaim memory
+          set((state) => ({
+            tasks: state.tasks.map((t) =>
+              t.id === task.id
+                ? { ...t, file: undefined, previewUrl: undefined, status: "done", progress: 100 }
+                : t
+            ),
+          }));
+          if (finishedPreviewUrl) {
+            revokePreviewUrl(finishedPreviewUrl);
+          }
+
+          finishedSinceRevalidate += 1;
+          maybeThrottledRevalidate(false);
+
+          // Tiny yield on mobile between files so WebKit can run GC & stay responsive
+          if (mobile) {
+            await new Promise((r) => window.setTimeout(r, 40));
+          }
+        } catch (err) {
+          set((state) => ({
+            tasks: state.tasks.map((t) =>
+              t.id === task.id
+                ? {
+                  ...t,
+                  status: "error",
+                  error: getApiErrorMessage(err, "Gagal mengunggah"),
+                }
+                : t
+            ),
+          }));
         }
-        onAnyFinished?.();
-      } catch (err) {
-        set((state) => ({
-          tasks: state.tasks.map((t) =>
-            t.id === task.id
-              ? {
-                ...t,
-                status: "error",
-                error: getApiErrorMessage(err, "Gagal mengunggah"),
-              }
-              : t
-          ),
-        }));
       }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, runWorker));
+    } finally {
+      activePumpPromise = null;
     }
-  };
 
-  await Promise.all(Array.from({ length: concurrency }, runWorker));
+    if (finishedSinceRevalidate > 0) {
+      maybeThrottledRevalidate(true);
+    }
 
-  const hasErrors = get().tasks.some((t) => t.status === "error");
-  const stillActive = get().tasks.some(
-    (t) => t.status === "queued" || t.status === "uploading"
-  );
-  if (!hasErrors && !stillActive) {
-    window.setTimeout(() => {
-      const current = get().tasks;
-      if (current.length > 0 && current.every((t) => t.status === "done")) {
-        for (const t of current) {
-          revokePreviewUrl(t.previewUrl);
-        }
-        set(() => ({ tasks: [], isExpanded: false }));
-      }
-    }, 2600);
-  }
+    // If new tasks arrived right as workers exited, continue pumping them
+    if (get().tasks.some((t) => t.status === "queued" && t.file)) {
+      return ensurePumpRunning(set, get);
+    }
+
+    const hasErrors = get().tasks.some((t) => t.status === "error");
+    const stillActive = get().tasks.some(
+      (t) => t.status === "queued" || t.status === "uploading"
+    );
+    if (!hasErrors && !stillActive) {
+      scheduleClearCompleted(set, get);
+    }
+  })();
+
+  return activePumpPromise;
 }
 
 export const useUploadQueueStore = create<UploadQueueState>((set, get) => ({
@@ -266,6 +331,17 @@ export const useUploadQueueStore = create<UploadQueueState>((set, get) => ({
   enqueueFiles: async (files, folderId, visibility, onAnyFinished) => {
     if (files.length === 0) return;
 
+    if (clearDoneTimer !== null) {
+      window.clearTimeout(clearDoneTimer);
+      clearDoneTimer = null;
+    }
+    if (onAnyFinished) {
+      latestOnAnyFinished = onAnyFinished;
+    }
+
+    const skipInlinePreviews =
+      isMobileUploadProfile() || files.length > BULK_LOW_MEMORY_THRESHOLD;
+
     const newTasks: UploadTaskItem[] = files.map((file) => {
       const mediaKind = classifyUploadMediaKind(file);
       return {
@@ -276,7 +352,7 @@ export const useUploadQueueStore = create<UploadQueueState>((set, get) => ({
         name: file.name,
         size: file.size,
         mediaKind,
-        previewUrl: createTaskPreviewUrl(file, mediaKind),
+        previewUrl: skipInlinePreviews ? undefined : createTaskPreviewUrl(file, mediaKind),
         progress: 0,
         status: "queued",
       };
@@ -286,12 +362,16 @@ export const useUploadQueueStore = create<UploadQueueState>((set, get) => ({
       tasks: [...state.tasks, ...newTasks],
     }));
 
-    await processTasks(newTasks, set, get, onAnyFinished);
+    await ensurePumpRunning(set, get);
   },
 
   retryFailed: async (onAnyFinished) => {
-    const failed = get().tasks.filter((t) => t.status === "error");
+    const failed = get().tasks.filter((t) => t.status === "error" && t.file);
     if (failed.length === 0) return;
+
+    if (onAnyFinished) {
+      latestOnAnyFinished = onAnyFinished;
+    }
 
     const failedIds = new Set(failed.map((t) => t.id));
     set((state) => ({
@@ -300,6 +380,6 @@ export const useUploadQueueStore = create<UploadQueueState>((set, get) => ({
       ),
     }));
 
-    await processTasks(failed, set, get, onAnyFinished);
+    await ensurePumpRunning(set, get);
   },
 }));

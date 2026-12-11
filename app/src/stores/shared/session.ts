@@ -2,20 +2,51 @@ const ACCESS_TOKEN_KEY = "fanvault.accessToken";
 const REFRESH_TOKEN_KEY = "fanvault.refreshToken";
 const USER_KEY = "fanvault.user";
 
+// In-memory mirror so auth never breaks if iOS Safari/PWA localStorage throws QuotaExceededError
+let memAccessToken: string | null = null;
+let memRefreshToken: string | null = null;
+let memUser: unknown = null;
+
+function safeGetItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetItem(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Keep in-memory fallback intact if storage quota is full
+  }
+}
+
+function safeRemoveItem(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function getAccessToken(): string | null {
-  return localStorage.getItem(ACCESS_TOKEN_KEY);
+  return memAccessToken ?? safeGetItem(ACCESS_TOKEN_KEY);
 }
 
 export function setAccessToken(token: string): void {
-  localStorage.setItem(ACCESS_TOKEN_KEY, token);
+  memAccessToken = token;
+  safeSetItem(ACCESS_TOKEN_KEY, token);
 }
 
 export function getRefreshToken(): string | null {
-  return localStorage.getItem(REFRESH_TOKEN_KEY);
+  return memRefreshToken ?? safeGetItem(REFRESH_TOKEN_KEY);
 }
 
 export function setRefreshToken(token: string): void {
-  localStorage.setItem(REFRESH_TOKEN_KEY, token);
+  memRefreshToken = token;
+  safeSetItem(REFRESH_TOKEN_KEY, token);
 }
 
 export function setTokens(accessToken: string, refreshToken: string): void {
@@ -24,9 +55,12 @@ export function setTokens(accessToken: string, refreshToken: string): void {
 }
 
 export function clearSession(): void {
-  localStorage.removeItem(ACCESS_TOKEN_KEY);
-  localStorage.removeItem(REFRESH_TOKEN_KEY);
-  localStorage.removeItem(USER_KEY);
+  memAccessToken = null;
+  memRefreshToken = null;
+  memUser = null;
+  safeRemoveItem(ACCESS_TOKEN_KEY);
+  safeRemoveItem(REFRESH_TOKEN_KEY);
+  safeRemoveItem(USER_KEY);
 }
 
 export function clearAccessToken(): void {
@@ -38,17 +72,22 @@ export function hasAccessToken(): boolean {
 }
 
 export function getCachedUser<T>(): T | null {
+  if (memUser) return memUser as T;
   try {
-    const raw = localStorage.getItem(USER_KEY);
-    return raw ? (JSON.parse(raw) as T) : null;
+    const raw = safeGetItem(USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as T;
+    memUser = parsed;
+    return parsed;
   } catch {
     return null;
   }
 }
 
 export function setCachedUser<T>(user: T): void {
+  memUser = user;
   try {
-    localStorage.setItem(USER_KEY, JSON.stringify(user));
+    safeSetItem(USER_KEY, JSON.stringify(user));
   } catch {
     // ignore storage errors
   }

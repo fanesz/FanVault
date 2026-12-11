@@ -67,7 +67,7 @@ export function useCurrentUser() {
 }
 
 export function useLoginMutation() {
-  const { mutate } = useSWRConfig();
+  const { cache, mutate } = useSWRConfig();
 
   return useSWRMutation<LoginResponse, ApiError, ReturnType<typeof authKeys.login>, LoginRequest>(
     authKeys.login(),
@@ -78,6 +78,12 @@ export function useLoginMutation() {
         setTokens(data.accessToken, data.refreshToken);
         setCachedUser(data.user);
         markAuthChecked();
+        // Clear any stale 401/unauthenticated SWR entries from before login
+        for (const k of Array.from(cache.keys())) {
+          if (!k.includes("\"auth\",\"me\"")) {
+            cache.delete(k);
+          }
+        }
         void mutate(authKeys.me(), data.user, { revalidate: false });
       },
     }

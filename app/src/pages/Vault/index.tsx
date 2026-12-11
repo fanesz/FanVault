@@ -1151,6 +1151,9 @@ export default function VaultPage() {
         toast.error("Folder ini hanya bisa dilihat");
         return;
       }
+      if (arr.length >= 5) {
+        toast.info(`Menyiapkan ${arr.length} file untuk diunggah...`);
+      }
       void enqueueFiles(arr, activeFolderId, activeUploadVisibility, () => {
         void revalidateVault();
       });

@@ -119,8 +119,16 @@ async function refreshAccessTokenRequest(): Promise<string> {
     setTokens(nextAccess, nextRefresh);
     return nextAccess;
   } catch (error) {
-    clearSession();
-    throw normalizeApiError(error);
+    const normalized = normalizeApiError(error);
+    // Only clear session when the server explicitly rejected the refresh token (401/403)
+    // AND the user hasn't already logged in with a newer token in the meantime.
+    if (
+      (normalized.status === 401 || normalized.status === 403) &&
+      getRefreshToken() === refreshToken
+    ) {
+      clearSession();
+    }
+    throw normalized;
   }
 }
 

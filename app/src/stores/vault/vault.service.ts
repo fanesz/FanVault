@@ -236,6 +236,7 @@ class VaultService {
         form.append("file", file);
 
         const response = await apiClient.post<APIResponse<FileItem[]>>("/v1/files/upload", form, {
+          timeout: 120_000,
           onUploadProgress: (evt) => {
             if (evt.total && evt.total > 0) {
               onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
@@ -250,17 +251,19 @@ class VaultService {
     }
 
     // Chunked upload for files above the direct threshold (16 MB desktop / 4 MB mobile) (Cloudflare Tunnel safe + max LAN speed)
-    const init = unwrap(
-      await this.api.POST<InitUploadResponse>("/v1/uploads/init", {
-        folderId,
-        visibility: folderId ? "private" : visibility,
-        filename: file.name,
-        mimeType: file.type || "application/octet-stream",
-        totalSize: file.size,
-        clientModifiedAt: file.lastModified > 0 ? file.lastModified : undefined,
-        chunkSize: mobile ? MOBILE_CHUNK_SIZE : undefined,
-      }),
-      "Gagal memulai unggahan"
+    const init = await withRetry(async () =>
+      unwrap(
+        await this.api.POST<InitUploadResponse>("/v1/uploads/init", {
+          folderId,
+          visibility: folderId ? "private" : visibility,
+          filename: file.name,
+          mimeType: file.type || "application/octet-stream",
+          totalSize: file.size,
+          clientModifiedAt: file.lastModified > 0 ? file.lastModified : undefined,
+          chunkSize: mobile ? MOBILE_CHUNK_SIZE : undefined,
+        }),
+        "Gagal memulai unggahan"
+      )
     );
 
     const chunkSize = init.chunkSize;
@@ -286,6 +289,7 @@ class VaultService {
 
         await withRetry(async () => {
           await apiClient.put(`/v1/uploads/${init.uploadId}/chunks/${index}`, slice, {
+            timeout: 90_000,
             headers: {
               "Content-Type": "application/octet-stream",
             },
