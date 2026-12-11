@@ -362,15 +362,6 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function isMobileEnvironment(): boolean {
-  if (typeof window === "undefined") return false;
-  return (
-    window.innerWidth < 768 ||
-    (typeof navigator !== "undefined" &&
-      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent))
-  );
-}
-
 function readSavedViewMode(): ViewMode {
   const saved = window.localStorage.getItem("fanvault.viewMode");
   if (saved === "list") return "list";
@@ -469,7 +460,7 @@ export default function VaultPage() {
   const [groupBy, setGroupBy] = useState<GroupByOption>(() => {
     const saved = window.localStorage.getItem("fanvault.groupBy");
     if (saved === "day" || saved === "month" || saved === "none") return saved;
-    return isMobileEnvironment() ? "day" : "none";
+    return "month";
   });
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [collapsedUserSections, setCollapsedUserSections] = useState<Set<string>>(() => new Set());
@@ -599,6 +590,7 @@ export default function VaultPage() {
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [fileInputKey, setFileInputKey] = useState(0);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const sortMenuRef = useRef<HTMLDivElement | null>(null);
   const mobileOptionsRef = useRef<HTMLDivElement | null>(null);
@@ -2486,16 +2478,15 @@ export default function VaultPage() {
               <span className="hidden sm:inline lg:hidden xl:inline">Folder</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
+            <label
+              htmlFor="fanvault-file-upload"
               title="Unggah file"
               aria-label="Unggah file"
-              className="inline-flex h-8 w-auto shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97] sm:h-9 sm:px-4"
+              className="inline-flex h-8 w-auto shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97] sm:h-9 sm:px-4"
             >
               <Upload className="h-4 w-4" strokeWidth={1.75} />
               <span>Upload</span>
-            </button>
+            </label>
           </>
         )}
       </div>
@@ -2716,17 +2707,21 @@ export default function VaultPage() {
       hideMobileTabBar={totalSelected > 0 || Boolean(clipboard)}
       headerContent={headerContent}
     >
-      {/* Hidden multi-file picker */}
+      {/* Off-screen multi-file picker (avoid display:none + remount key for iOS Safari reliability) */}
       <input
+        id="fanvault-file-upload"
+        key={fileInputKey}
         ref={fileInputRef}
         type="file"
         multiple
-        className="hidden"
+        className="sr-only"
         onChange={(e) => {
-          if (e.target.files) {
-            handleUploadFiles(e.target.files);
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          if (picked.length > 0) {
+            handleUploadFiles(picked);
           }
           e.target.value = "";
+          setFileInputKey((k) => k + 1);
         }}
       />
 
