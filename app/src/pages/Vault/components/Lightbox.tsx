@@ -411,6 +411,7 @@ export function Lightbox({
   const zoomRef = useRef(MIN_ZOOM);
   const panRef = useRef({ x: 0, y: 0 });
   const didDragRef = useRef(false);
+  const backdropPointerDownRef = useRef(false);
   const suppressBackdropClickUntilRef = useRef(0);
   const suppressDoubleClickUntilRef = useRef(0);
 
@@ -688,6 +689,12 @@ export function Lightbox({
   // Synthetic history entry so Back closes Lightbox instead of leaving the folder route
   useEffect(() => {
     if (isOpen) {
+      // Guard against the ghost `click` event synthesized right after `pointerup` on a grid tile
+      // (otherwise tapping a tile near the top/bottom edge lands on the newly-mounted backdrop
+      // and immediately closes Lightbox).
+      backdropPointerDownRef.current = false;
+      suppressBackdropClickUntilRef.current = Date.now() + 450;
+
       if (!pushedHistoryRef.current) {
         window.history.pushState({ fanvaultLightbox: true }, "");
         pushedHistoryRef.current = true;
@@ -1353,9 +1360,18 @@ export function Lightbox({
     setIsDragging(false);
   };
 
+  const handleStagePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    backdropPointerDownRef.current = Boolean(
+      target && !target.closest("[data-lightbox-media], button, a, input, video")
+    );
+  };
+
   const handleStageBackdropClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const startedOnBackdrop = backdropPointerDownRef.current;
+    backdropPointerDownRef.current = false;
     if (renaming) return;
-    if (didDragRef.current || Date.now() < suppressBackdropClickUntilRef.current) {
+    if (!startedOnBackdrop || didDragRef.current || Date.now() < suppressBackdropClickUntilRef.current) {
       didDragRef.current = false;
       return;
     }
@@ -1638,6 +1654,7 @@ export function Lightbox({
           <div className="relative flex flex-1 overflow-hidden">
             <div
               ref={stageRef}
+              onPointerDownCapture={handleStagePointerDownCapture}
               onClick={handleStageBackdropClick}
               className="relative flex flex-1 items-center justify-center overflow-hidden p-2 touch-none sm:p-6"
             >
