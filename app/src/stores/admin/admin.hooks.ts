@@ -1,5 +1,5 @@
 import useSWR, { unstable_serialize, useSWRConfig } from "swr";
-import type { ApiError } from "@stores/shared";
+import { type ApiError, removePersistedCache } from "@stores/shared";
 import { evictMedia } from "@stores/vault/mediaCache";
 import { vaultKeys } from "@stores/vault/vault.keys";
 import useSWRMutation from "swr/mutation";
@@ -35,7 +35,9 @@ export function useCreateUserMutation() {
     (_k, { arg }) => adminService.createUser(arg),
     {
       onSuccess: () => {
+        removePersistedCache("fanvault.cache.users");
         void mutate(adminKeys.users());
+        void mutate(vaultKeys.users());
       },
     }
   );
@@ -57,7 +59,9 @@ export function useDeleteUserMutation() {
     (_k, { arg }) => adminService.deleteUser(arg),
     {
       onSuccess: () => {
+        removePersistedCache("fanvault.cache.users");
         void mutate(adminKeys.users());
+        void mutate(vaultKeys.users());
       },
     }
   );
@@ -74,6 +78,7 @@ export function useRestoreTrashMutation() {
     (_k, { arg }) => adminService.restoreTrash(arg),
     {
       onSuccess: () => {
+        removePersistedCache("fanvault.cache.storage");
         void mutate(adminKeys.trash());
         void mutate(
           (key) =>
@@ -113,6 +118,7 @@ export function usePurgeTrashMutation() {
     },
     {
       onSuccess: () => {
+        removePersistedCache("fanvault.cache.storage");
         void mutate(adminKeys.trash());
         void mutate(vaultKeys.storage());
       },
@@ -137,6 +143,7 @@ export function useEmptyTrashMutation() {
     },
     {
       onSuccess: () => {
+        removePersistedCache("fanvault.cache.storage");
         void mutate(adminKeys.trash());
         void mutate(vaultKeys.storage());
       },

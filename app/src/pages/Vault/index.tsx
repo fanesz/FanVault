@@ -27,6 +27,7 @@ import {
   Info,
   LayoutGrid,
   List,
+  Loader2,
   Lock,
   Minus,
   MoreVertical,
@@ -113,6 +114,13 @@ interface FileGroup {
   key: string;
   label: string;
   sortKey: number;
+  files: FileItem[];
+}
+
+interface UserVaultSection {
+  ownerId: string;
+  ownerName: string;
+  folders: FolderItem[];
   files: FileItem[];
 }
 
@@ -379,7 +387,13 @@ function readSavedGridCols(): number | null {
 }
 
 function parseScopeParam(raw: string | null): VaultScope {
-  if (raw === "public" || raw === "private" || raw === "shared" || raw === "all") {
+  if (
+    raw === "public" ||
+    raw === "private" ||
+    raw === "shared" ||
+    raw === "others" ||
+    raw === "all"
+  ) {
     return raw;
   }
   return "all";
@@ -395,18 +409,39 @@ export default function VaultPage() {
   const defaultTarget = useDefaultFolderStore((s) => s.target);
   const setDefaultTarget = useDefaultFolderStore((s) => s.setDefaultTarget);
 
-  const [scope, setScope] = useState<VaultScope>(() =>
-    parseScopeParam(searchParams.get("scope"))
-  );
+  const [scope, setScope] = useState<VaultScope>(() => {
+    const parsed = parseScopeParam(searchParams.get("scope"));
+    return parsed === "others" && user?.role !== "admin" ? "all" : parsed;
+  });
   const [searchInput, setSearchInput] = useState("");
   const debouncedSearch = useDebounce(searchInput, 260);
 
   useEffect(() => {
     const paramScope = searchParams.get("scope");
     if (paramScope) {
-      setScope(parseScopeParam(paramScope));
+      const parsed = parseScopeParam(paramScope);
+      if (parsed === "others" && user && user.role !== "admin") {
+        setScope("all");
+        if (!activeFolderId) {
+          setSearchParams({}, { replace: true });
+        }
+        return;
+      }
+      setScope(parsed);
     }
-  }, [searchParams]);
+  }, [activeFolderId, searchParams, setSearchParams, user]);
+
+  useEffect(() => {
+    if (scope === "others" && user && user.role !== "admin") {
+      setScope("all");
+      if (!activeFolderId) {
+        setSearchParams({}, { replace: true });
+      }
+    }
+  }, [activeFolderId, scope, setSearchParams, user]);
+
+  const effectiveScope: VaultScope =
+    scope === "others" && user?.role !== "admin" ? "all" : scope;
 
   // Auto-open configured default folder once when launching app at `/`
   useEffect(() => {
@@ -437,6 +472,7 @@ export default function VaultPage() {
     return isMobileEnvironment() ? "day" : "none";
   });
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [collapsedUserSections, setCollapsedUserSections] = useState<Set<string>>(() => new Set());
   const [uploadedByUser, setUploadedByUser] = useState<InternalUserItem | null>(null);
   const [userFilterOpen, setUserFilterOpen] = useState(false);
 
@@ -463,21 +499,33 @@ export default function VaultPage() {
 
   useEffect(() => {
     setCollapsedGroups(new Set());
-  }, [groupBy, activeFolderId, scope]);
+  }, [groupBy, activeFolderId, effectiveScope]);
 
   useEffect(() => {
-    if (scope === "private" || scope === "shared" || (!activeFolderId && scope === "all")) {
+    setCollapsedUserSections(new Set());
+  }, [activeFolderId, effectiveScope]);
+
+  useEffect(() => {
+    if (
+      effectiveScope === "private" ||
+      effectiveScope === "shared" ||
+      effectiveScope === "others" ||
+      (!activeFolderId && effectiveScope === "all")
+    ) {
       setUploadedByUser(null);
     }
-  }, [activeFolderId, scope]);
+  }, [activeFolderId, effectiveScope]);
 
   const effectiveUploadedBy =
-    scope === "private" || scope === "shared" || (!activeFolderId && scope === "all")
+    effectiveScope === "private" ||
+    effectiveScope === "shared" ||
+    effectiveScope === "others" ||
+    (!activeFolderId && effectiveScope === "all")
       ? null
       : (uploadedByUser?.id ?? null);
 
   const { data, isLoading, error } = useVaultContents(
-    scope,
+    effectiveScope,
     activeFolderId,
     debouncedSearch,
     effectiveUploadedBy
@@ -647,10 +695,11 @@ export default function VaultPage() {
   const rawFiles = data?.files ?? [];
   const breadcrumbs = data?.breadcrumbs ?? [];
   const currentFolder = data?.currentFolder ?? null;
-  const canUploadHere = data?.canUploadHere ?? true;
+  const canUploadHere =
+    !activeFolderId && effectiveScope === "others" ? false : (data?.canUploadHere ?? true);
 
   const isPublicContext =
-    scope === "public" ||
+    effectiveScope === "public" ||
     currentFolder?.effectiveMode === "public_read" ||
     currentFolder?.effectiveMode === "public_write";
 
@@ -686,15 +735,65 @@ export default function VaultPage() {
     return list;
   }, [rawFiles, sortBy]);
 
+  const isOthersGroupedView =
+    effectiveScope === "others" && !activeFolderId && !debouncedSearch;
+
+  const userSections = useMemo<UserVaultSection[]>(() => {
+    if (!isOthersGroupedView) return [];
+    const sectionMap = new Map<string, UserVaultSection>();
+
+    for (const folder of folders) {
+      const ownerName = folder.ownerName?.trim() || "Pengguna";
+      const existing = sectionMap.get(folder.ownerId);
+      if (existing) {
+        if (existing.ownerName === "Pengguna" && folder.ownerName?.trim()) {
+          existing.ownerName = ownerName;
+        }
+        existing.folders.push(folder);
+      } else {
+        sectionMap.set(folder.ownerId, {
+          ownerId: folder.ownerId,
+          ownerName,
+          folders: [folder],
+          files: [],
+        });
+      }
+    }
+
+    for (const file of files) {
+      const ownerName = file.ownerName?.trim() || "Pengguna";
+      const existing = sectionMap.get(file.ownerId);
+      if (existing) {
+        if (existing.ownerName === "Pengguna" && file.ownerName?.trim()) {
+          existing.ownerName = ownerName;
+        }
+        existing.files.push(file);
+      } else {
+        sectionMap.set(file.ownerId, {
+          ownerId: file.ownerId,
+          ownerName,
+          folders: [],
+          files: [file],
+        });
+      }
+    }
+
+    return Array.from(sectionMap.values()).sort((a, b) =>
+      a.ownerName.localeCompare(b.ownerName, "id", { sensitivity: "base" })
+    );
+  }, [files, folders, isOthersGroupedView]);
+
   const groupedFiles = useMemo(
-    () => (groupBy === "none" ? [] : buildFileGroups(files, groupBy)),
-    [files, groupBy]
+    () => (isOthersGroupedView || groupBy === "none" ? [] : buildFileGroups(files, groupBy)),
+    [files, groupBy, isOthersGroupedView]
   );
 
-  const orderedFiles = useMemo(
-    () => (groupBy === "none" ? files : groupedFiles.flatMap((g) => g.files)),
-    [files, groupBy, groupedFiles]
-  );
+  const orderedFiles = useMemo(() => {
+    if (isOthersGroupedView) {
+      return userSections.flatMap((section) => section.files);
+    }
+    return groupBy === "none" ? files : groupedFiles.flatMap((g) => g.files);
+  }, [files, groupBy, groupedFiles, isOthersGroupedView, userSections]);
 
   const allGroupsCollapsed =
     groupedFiles.length > 0 && groupedFiles.every((g) => collapsedGroups.has(g.key));
@@ -711,6 +810,18 @@ export default function VaultPage() {
     });
   }, []);
 
+  const toggleUserSectionCollapsed = useCallback((ownerId: string) => {
+    setCollapsedUserSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(ownerId)) {
+        next.delete(ownerId);
+      } else {
+        next.add(ownerId);
+      }
+      return next;
+    });
+  }, []);
+
   const toggleAllGroupsCollapsed = useCallback(() => {
     if (allGroupsCollapsed) {
       setCollapsedGroups(new Set());
@@ -719,19 +830,63 @@ export default function VaultPage() {
     }
   }, [allGroupsCollapsed, groupedFiles]);
 
-  const activeUploadTasks = useMemo(() => {
+  const viewUploadTasks = useMemo(() => {
     if (debouncedSearch) return [];
+    if (activeFolderId === null && effectiveScope === "others") return [];
     return uploadTasks.filter((t) => {
-      if (t.status === "done") return false;
       if (t.folderId !== activeFolderId) return false;
       if (activeFolderId === null) {
-        if (scope === "public" && t.visibility !== "public") return false;
-        if (scope === "private" && t.visibility !== "private") return false;
-        if (scope === "shared") return false;
+        if (effectiveScope === "public" && t.visibility !== "public") return false;
+        if (effectiveScope === "private" && t.visibility !== "private") return false;
+        if (effectiveScope === "shared") return false;
       }
       return true;
     });
-  }, [uploadTasks, debouncedSearch, activeFolderId, scope]);
+  }, [uploadTasks, debouncedSearch, activeFolderId, effectiveScope]);
+
+  const activeUploadTasks = useMemo(
+    () => viewUploadTasks.filter((t) => t.status !== "done"),
+    [viewUploadTasks]
+  );
+
+  const inlineUploadSummary = useMemo(() => {
+    if (activeUploadTasks.length === 0) return null;
+    const total = viewUploadTasks.length;
+    const doneCount = viewUploadTasks.filter((t) => t.status === "done").length;
+    const uploadingTasks = activeUploadTasks.filter((t) => t.status === "uploading");
+    const queuedTasks = activeUploadTasks.filter((t) => t.status === "queued");
+    const errorTasks = activeUploadTasks.filter((t) => t.status === "error");
+    const activeCount = uploadingTasks.length + queuedTasks.length;
+    const currentTask =
+      uploadingTasks[0] ?? queuedTasks[0] ?? errorTasks[0] ?? activeUploadTasks[0];
+    const avgProgress =
+      total > 0
+        ? Math.max(
+          0,
+          Math.min(
+            100,
+            Math.round(viewUploadTasks.reduce((acc, t) => acc + t.progress, 0) / total)
+          )
+        )
+        : 0;
+
+    return {
+      total,
+      doneCount,
+      activeCount,
+      errorCount: errorTasks.length,
+      currentTaskName: currentTask?.name ?? "",
+      avgProgress,
+    };
+  }, [activeUploadTasks, viewUploadTasks]);
+
+  const totalNonDoneUploads = useMemo(
+    () => uploadTasks.filter((t) => t.status !== "done").length,
+    [uploadTasks]
+  );
+
+  const hideUploadPillForInline =
+    activeUploadTasks.length > 0 && activeUploadTasks.length === totalNonDoneUploads;
 
   const handlePullRefresh = useCallback(async () => {
     await revalidateVault();
@@ -918,6 +1073,7 @@ export default function VaultPage() {
 
   // Unified flat row model for BOTH flat and grouped views
   const virtualRows = useMemo<VirtualRow[]>(() => {
+    if (isOthersGroupedView) return [];
     const rows: VirtualRow[] = [];
     const perRow = Math.max(1, effectiveCols);
     if (groupBy === "none") {
@@ -938,9 +1094,10 @@ export default function VaultPage() {
       }
     }
     return rows;
-  }, [files, groupBy, groupedFiles, collapsedGroups, effectiveCols]);
+  }, [files, groupBy, groupedFiles, collapsedGroups, effectiveCols, isOthersGroupedView]);
 
   const fileRowHeight = viewMode === "list" ? 68 + gap : tileSizePx + gap;
+  const hasInlineUploadStrip = Boolean(inlineUploadSummary);
 
   useLayoutEffect(() => {
     const el = gridWrapperRef.current;
@@ -950,9 +1107,9 @@ export default function VaultPage() {
   }, [
     folders.length,
     files.length,
-    activeUploadTasks.length,
+    hasInlineUploadStrip,
     activeFolderId,
-    scope,
+    effectiveScope,
     viewMode,
     gridWidth,
     groupBy,
@@ -1961,16 +2118,18 @@ export default function VaultPage() {
         public: "Ruang Publik",
         private: "Ruang Pribadi",
         shared: "Dibagikan ke Saya",
-      }[scope];
+        others: "Pengguna lain",
+      }[effectiveScope];
 
   const handleSelectScopeFromShell = (nextScope: VaultScope) => {
-    setScope(nextScope);
+    const safeScope = nextScope === "others" && user?.role !== "admin" ? "all" : nextScope;
+    setScope(safeScope);
     if (activeFolderId) {
-      navigate(nextScope === "all" ? "/" : `/?scope=${nextScope}`);
-    } else if (nextScope === "all") {
+      navigate(safeScope === "all" ? "/" : `/?scope=${safeScope}`);
+    } else if (safeScope === "all") {
       setSearchParams({}, { replace: true });
     } else {
-      setSearchParams({ scope: nextScope }, { replace: true });
+      setSearchParams({ scope: safeScope }, { replace: true });
     }
   };
 
@@ -2340,9 +2499,214 @@ export default function VaultPage() {
     </div>
   );
 
+  const renderFolderCard = (folder: FolderItem, showPrivateMobileBadge = false) => {
+    const menuOpen =
+      contextMenu?.kind === "folder-button" && contextMenu.folder.id === folder.id;
+    const selected = selectedFolderIds.has(folder.id);
+    const isDefaultFolder =
+      defaultTarget?.kind === "folder" && defaultTarget.folderId === folder.id;
+    const isPublicFolder =
+      folder.effectiveMode === "public_write" || folder.effectiveMode === "public_read";
+    const dropHover = activeDropTarget?.kind === "folder" && activeDropTarget.id === folder.id;
+    const isDraggingThisFolder = Boolean(dragging?.folderIds.includes(folder.id));
+    const folderModifiable = canWriteFolder(folder);
+    const showMobileVisibilityBadge = isPublicFolder || showPrivateMobileBadge;
+
+    return (
+      <div
+        key={folder.id}
+        data-folder-id={folder.id}
+        data-drop-folder-id={folder.id}
+        data-folder-name={folder.name}
+        draggable={false}
+        style={{ WebkitTouchCallout: "none" }}
+        onPointerDown={(e) => {
+          if (e.pointerType === "touch") {
+            clearFolderHold();
+            folderHoldOriginRef.current = { x: e.clientX, y: e.clientY };
+            folderHoldTimerRef.current = window.setTimeout(() => {
+              folderHoldTimerRef.current = null;
+              folderHoldOriginRef.current = null;
+              suppressClickUntilRef.current = Date.now() + 450;
+              navigator.vibrate?.(15);
+              setSelectionMode(true);
+              setSelectedFolderIds((prev) => {
+                const next = new Set(prev);
+                next.add(folder.id);
+                return next;
+              });
+            }, 380);
+            return;
+          }
+          if (folderModifiable) {
+            beginPointerDragForFolder(e, folder);
+          }
+        }}
+        onPointerMove={(e) => {
+          if (folderHoldTimerRef.current !== null && folderHoldOriginRef.current) {
+            if (
+              Math.hypot(
+                e.clientX - folderHoldOriginRef.current.x,
+                e.clientY - folderHoldOriginRef.current.y
+              ) > 6
+            ) {
+              clearFolderHold();
+            }
+          }
+        }}
+        onPointerUp={clearFolderHold}
+        onPointerCancel={clearFolderHold}
+        onPointerLeave={clearFolderHold}
+        onContextMenu={(e) => handleFolderContextMenu(e, folder)}
+        className={`group relative flex select-none flex-col items-center justify-between rounded-2xl px-1.5 py-2 transition-[transform,border-color,background-color,opacity] duration-150 sm:flex-row sm:items-center sm:gap-3 sm:p-3.5 ${
+          dropHover
+            ? "scale-[1.01] border border-[var(--accent)] bg-[var(--accent-soft)] ring-2 ring-[var(--accent)]"
+            : selected
+              ? "border border-[var(--accent)] bg-[var(--accent-soft)]"
+              : "glass-card hover:border-[var(--border-strong)]"
+        } ${isDraggingThisFolder ? "opacity-40 scale-[0.97]" : isCutFolder(folder.id) ? "opacity-50" : ""}`}
+      >
+        {/* Mobile top-left micro-badges (Publik / Pribadi / Default) when not selecting */}
+        {!(selected || selectionMode) && (showMobileVisibilityBadge || isDefaultFolder) && (
+          <div className="pointer-events-none absolute left-1 top-1 z-10 flex items-center gap-0.5 sm:hidden">
+            {isPublicFolder ? (
+              <span
+                title="Publik"
+                className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]"
+              >
+                <Globe className="h-2.5 w-2.5" strokeWidth={2} />
+              </span>
+            ) : showPrivateMobileBadge ? (
+              <span
+                title="Pribadi"
+                className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
+              >
+                <Lock className="h-2.5 w-2.5" strokeWidth={2} />
+              </span>
+            ) : null}
+            {isDefaultFolder && (
+              <span
+                title="Folder Default"
+                className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]"
+              >
+                <Star className="h-2.5 w-2.5" fill="currentColor" strokeWidth={1.75} />
+              </span>
+            )}
+          </div>
+        )}
+
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={(e) => {
+            if (Date.now() < suppressClickUntilRef.current) return;
+            if (selectionMode || e.ctrlKey || e.metaKey || e.shiftKey) {
+              toggleSelectFolder(folder);
+            } else {
+              navigate(`/folder/${folder.id}`);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              if (selectionMode) {
+                toggleSelectFolder(folder);
+              } else {
+                navigate(`/folder/${folder.id}`);
+              }
+            }
+          }}
+          className="flex w-full min-w-0 flex-1 cursor-pointer flex-col items-center pt-0.5 text-center outline-none sm:flex-row sm:items-center sm:gap-3 sm:pt-0 sm:text-left"
+        >
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] sm:h-11 sm:w-11">
+            <Folder className="h-5 w-5" strokeWidth={1.6} />
+          </div>
+          <div className="mt-1 w-full min-w-0 flex-1 sm:mt-0">
+            <div className="line-clamp-2 w-full break-words text-center text-[11px] font-medium leading-tight text-[var(--ink)] sm:line-clamp-none sm:truncate sm:text-left sm:text-sm sm:font-semibold">
+              {folder.name}
+            </div>
+            <div className="mt-1 hidden flex-wrap items-center gap-2 sm:flex">
+              {renderFolderBadge(folder)}
+              {isDefaultFolder && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
+                  <Star className="h-2.5 w-2.5" fill="currentColor" strokeWidth={1.6} />
+                  <span>Default</span>
+                </span>
+              )}
+              <span className="hidden text-xs tabular-nums text-[var(--ink-muted)] sm:inline">
+                {folder.itemCount} item
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="contents sm:flex sm:shrink-0 sm:items-center sm:gap-1">
+          {/* Folder Selection Circle */}
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleSelectFolder(folder);
+            }}
+            aria-label={`Pilih folder ${folder.name}`}
+            className={`absolute left-1 top-1 z-10 h-6 w-6 items-center justify-center rounded-full transition-opacity sm:static sm:flex sm:h-8 sm:w-8 ${
+              selected || selectionMode
+                ? "flex opacity-100"
+                : "hidden sm:opacity-0 sm:group-hover:opacity-100"
+            }`}
+          >
+            <span
+              className={`flex h-4 w-4 items-center justify-center rounded-full border transition-colors sm:h-5 sm:w-5 ${
+                selected
+                  ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                  : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-transparent"
+              }`}
+            >
+              <Check className="h-2.5 w-2.5 sm:h-3 sm:w-3" strokeWidth={2.75} />
+            </span>
+          </button>
+
+          {/* Folder Menu (Desktop/Tablet only — mobile uses touch hold to select) */}
+          <button
+            type="button"
+            data-context-menu-trigger={`folder-menu-${folder.id}`}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (menuOpen) {
+                setContextMenu(null);
+                return;
+              }
+              const rect = e.currentTarget.getBoundingClientRect();
+              setSortMenuOpen(false);
+              setMobileOptionsOpen(false);
+              setContextMenu({
+                kind: "folder-button",
+                folder,
+                x: rect.right,
+                y: rect.bottom + 4,
+                anchorTop: rect.top,
+                align: "right",
+                triggerId: `folder-menu-${folder.id}`,
+              });
+            }}
+            aria-label="Menu folder"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            className="hidden h-8 w-8 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)] sm:flex"
+          >
+            <MoreVertical className="h-4 w-4" strokeWidth={1.6} />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <AppShell
-      activeNav={scope}
+      activeNav={effectiveScope}
       onSelectScope={handleSelectScopeFromShell}
       activeDropScope={activeDropTarget?.kind === "scope" ? activeDropTarget.scope : null}
       isDraggingInternal={Boolean(dragging)}
@@ -2470,16 +2834,22 @@ export default function VaultPage() {
                 {currentSectionTitle}
               </h2>
               <span className="shrink-0 text-xs tabular-nums text-[var(--ink-muted)]">
-                {folders.length > 0 ? `${folders.length} folder` : ""}
-                {folders.length > 0 && files.length > 0 ? " • " : ""}
-                {files.length > 0 ? `${files.length} file` : ""}
+                {isOthersGroupedView ? (
+                  userSections.length > 0 ? `${userSections.length} pengguna` : ""
+                ) : (
+                  <>
+                    {folders.length > 0 ? `${folders.length} folder` : ""}
+                    {folders.length > 0 && files.length > 0 ? " • " : ""}
+                    {files.length > 0 ? `${files.length} file` : ""}
+                  </>
+                )}
               </span>
             </div>
           )}
 
           {/* Mobile (< sm) Compact Controls: optional Collapse-All icon + Single Opsi Dropdown */}
           <div ref={mobileOptionsRef} className="relative flex shrink-0 items-center gap-1.5 sm:hidden">
-            {groupBy !== "none" && groupedFiles.length > 0 && (
+            {!isOthersGroupedView && groupBy !== "none" && groupedFiles.length > 0 && (
               <button
                 type="button"
                 onClick={toggleAllGroupsCollapsed}
@@ -2993,525 +3363,291 @@ export default function VaultPage() {
           </div>
         )}
 
-        {/* Folders Section */}
-        {folders.length > 0 && (
-          <section className="mb-5 sm:mb-6">
-            <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-2 sm:gap-3 lg:grid-cols-3 xl:grid-cols-4">
-              {folders.map((folder) => {
-                const menuOpen =
-                  contextMenu?.kind === "folder-button" &&
-                  contextMenu.folder.id === folder.id;
-                const selected = selectedFolderIds.has(folder.id);
-                const isDefaultFolder =
-                  defaultTarget?.kind === "folder" && defaultTarget.folderId === folder.id;
-                const isPublicFolder =
-                  folder.effectiveMode === "public_write" ||
-                  folder.effectiveMode === "public_read";
-                const dropHover =
-                  activeDropTarget?.kind === "folder" && activeDropTarget.id === folder.id;
-                const isDraggingThisFolder = Boolean(dragging?.folderIds.includes(folder.id));
-                const folderModifiable = canWriteFolder(folder);
-
-                return (
-                  <div
-                    key={folder.id}
-                    data-folder-id={folder.id}
-                    data-drop-folder-id={folder.id}
-                    data-folder-name={folder.name}
-                    draggable={false}
-                    style={{ WebkitTouchCallout: "none" }}
-                    onPointerDown={(e) => {
-                      if (e.pointerType === "touch") {
-                        clearFolderHold();
-                        folderHoldOriginRef.current = { x: e.clientX, y: e.clientY };
-                        folderHoldTimerRef.current = window.setTimeout(() => {
-                          folderHoldTimerRef.current = null;
-                          folderHoldOriginRef.current = null;
-                          suppressClickUntilRef.current = Date.now() + 450;
-                          navigator.vibrate?.(15);
-                          setSelectionMode(true);
-                          setSelectedFolderIds((prev) => {
-                            const next = new Set(prev);
-                            next.add(folder.id);
-                            return next;
-                          });
-                        }, 380);
-                        return;
-                      }
-                      if (folderModifiable) {
-                        beginPointerDragForFolder(e, folder);
-                      }
-                    }}
-                    onPointerMove={(e) => {
-                      if (folderHoldTimerRef.current !== null && folderHoldOriginRef.current) {
-                        if (
-                          Math.hypot(
-                            e.clientX - folderHoldOriginRef.current.x,
-                            e.clientY - folderHoldOriginRef.current.y
-                          ) > 6
-                        ) {
-                          clearFolderHold();
-                        }
-                      }
-                    }}
-                    onPointerUp={clearFolderHold}
-                    onPointerCancel={clearFolderHold}
-                    onPointerLeave={clearFolderHold}
-                    onContextMenu={(e) => handleFolderContextMenu(e, folder)}
-                    className={`group relative flex select-none flex-col items-center justify-between rounded-2xl px-1.5 py-2 transition-[transform,border-color,background-color,opacity] duration-150 sm:flex-row sm:items-center sm:gap-3 sm:p-3.5 ${
-                      dropHover
-                        ? "scale-[1.01] border border-[var(--accent)] bg-[var(--accent-soft)] ring-2 ring-[var(--accent)]"
-                        : selected
-                          ? "border border-[var(--accent)] bg-[var(--accent-soft)]"
-                          : "glass-card hover:border-[var(--border-strong)]"
-                    } ${isDraggingThisFolder ? "opacity-40 scale-[0.97]" : isCutFolder(folder.id) ? "opacity-50" : ""}`}
-                  >
-                    {/* Mobile top-left micro-badges (Publik / Default) when not selecting */}
-                    {!(selected || selectionMode) && (isPublicFolder || isDefaultFolder) && (
-                      <div className="pointer-events-none absolute left-1 top-1 z-10 flex items-center gap-0.5 sm:hidden">
-                        {isPublicFolder && (
-                          <span
-                            title="Publik"
-                            className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]"
-                          >
-                            <Globe className="h-2.5 w-2.5" strokeWidth={2} />
-                          </span>
-                        )}
-                        {isDefaultFolder && (
-                          <span
-                            title="Folder Default"
-                            className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]"
-                          >
-                            <Star className="h-2.5 w-2.5" fill="currentColor" strokeWidth={1.75} />
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={(e) => {
-                        if (Date.now() < suppressClickUntilRef.current) return;
-                        if (selectionMode || e.ctrlKey || e.metaKey || e.shiftKey) {
-                          toggleSelectFolder(folder);
-                        } else {
-                          navigate(`/folder/${folder.id}`);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          if (selectionMode) {
-                            toggleSelectFolder(folder);
-                          } else {
-                            navigate(`/folder/${folder.id}`);
-                          }
-                        }
-                      }}
-                      className="flex w-full min-w-0 flex-1 cursor-pointer flex-col items-center pt-0.5 text-center outline-none sm:flex-row sm:items-center sm:gap-3 sm:pt-0 sm:text-left"
-                    >
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] sm:h-11 sm:w-11">
-                        <Folder className="h-5 w-5" strokeWidth={1.6} />
-                      </div>
-                      <div className="mt-1 w-full min-w-0 flex-1 sm:mt-0">
-                        <div className="line-clamp-2 w-full break-words text-center text-[11px] font-medium leading-tight text-[var(--ink)] sm:line-clamp-none sm:truncate sm:text-left sm:text-sm sm:font-semibold">
-                          {folder.name}
-                        </div>
-                        <div className="mt-1 hidden flex-wrap items-center gap-2 sm:flex">
-                          {renderFolderBadge(folder)}
-                          {isDefaultFolder && (
-                            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-                              <Star className="h-2.5 w-2.5" fill="currentColor" strokeWidth={1.6} />
-                              <span>Default</span>
-                            </span>
-                          )}
-                          <span className="hidden text-xs tabular-nums text-[var(--ink-muted)] sm:inline">
-                            {folder.itemCount} item
-                          </span>
-                        </div>
-                      </div>
+        {/* Simple Fixed-Height Inline Upload Status Strip (zero layout shift / no FLIP) */}
+        <AnimatePresence>
+          {inlineUploadSummary && (
+            <motion.div
+              key="inline-upload-strip"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              role="status"
+              aria-live="polite"
+              className={`glass-card mb-3 rounded-2xl px-3.5 py-2.5 ${
+                inlineUploadSummary.activeCount === 0 && inlineUploadSummary.errorCount > 0
+                  ? "border-[var(--danger)]/45"
+                  : "border-[var(--accent)]/35"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  {inlineUploadSummary.activeCount > 0 ? (
+                    <Loader2
+                      className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]"
+                      strokeWidth={1.8}
+                    />
+                  ) : (
+                    <AlertCircle
+                      className="h-4 w-4 shrink-0 text-[var(--danger)]"
+                      strokeWidth={1.8}
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-semibold text-[var(--ink)]">
+                      {inlineUploadSummary.activeCount > 0
+                        ? `Mengunggah ${Math.min(
+                          inlineUploadSummary.total,
+                          inlineUploadSummary.doneCount + 1
+                        )}/${inlineUploadSummary.total} file`
+                        : `${inlineUploadSummary.errorCount} unggahan gagal`}
                     </div>
-
-                    <div className="contents sm:flex sm:shrink-0 sm:items-center sm:gap-1">
-                      {/* Folder Selection Circle */}
-                      <button
-                        type="button"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onPointerUp={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleSelectFolder(folder);
-                        }}
-                        aria-label={`Pilih folder ${folder.name}`}
-                        className={`absolute left-1 top-1 z-10 h-6 w-6 items-center justify-center rounded-full transition-opacity sm:static sm:flex sm:h-8 sm:w-8 ${
-                          selected || selectionMode
-                            ? "flex opacity-100"
-                            : "hidden sm:opacity-0 sm:group-hover:opacity-100"
-                        }`}
-                      >
-                        <span
-                          className={`flex h-4 w-4 items-center justify-center rounded-full border transition-colors sm:h-5 sm:w-5 ${
-                            selected
-                              ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                              : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-transparent"
-                          }`}
-                        >
-                          <Check className="h-2.5 w-2.5 sm:h-3 sm:w-3" strokeWidth={2.75} />
-                        </span>
-                      </button>
-
-                      {/* Folder Menu (Desktop/Tablet only — mobile uses touch hold to select) */}
-                      <button
-                        type="button"
-                        data-context-menu-trigger={`folder-menu-${folder.id}`}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (menuOpen) {
-                            setContextMenu(null);
-                            return;
-                          }
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          setSortMenuOpen(false);
-                          setMobileOptionsOpen(false);
-                          setContextMenu({
-                            kind: "folder-button",
-                            folder,
-                            x: rect.right,
-                            y: rect.bottom + 4,
-                            anchorTop: rect.top,
-                            align: "right",
-                            triggerId: `folder-menu-${folder.id}`,
-                          });
-                        }}
-                        aria-label="Menu folder"
-                        aria-haspopup="menu"
-                        aria-expanded={menuOpen}
-                        className="hidden h-8 w-8 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)] sm:flex"
-                      >
-                        <MoreVertical className="h-4 w-4" strokeWidth={1.6} />
-                      </button>
+                    <div className="truncate text-[11px] text-[var(--ink-muted)]">
+                      {inlineUploadSummary.currentTaskName || "\u00A0"}
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        {/* Inline Uploading Placeholder Tiles */}
-        <AnimatePresence>
-          {activeUploadTasks.length > 0 && (
-            <motion.div
-              key="inline-upload-tiles"
-              initial={{ opacity: 0, y: -6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              className={files.length > 0 ? "mb-3.5" : ""}
-            >
-              {viewMode === "list" ? (
-                <div className="space-y-2">
-                  <AnimatePresence initial={false}>
-                    {activeUploadTasks.map((task) => {
-                      const isError = task.status === "error";
-                      const pct = Math.max(0, Math.min(100, Math.round(task.progress)));
-                      return (
-                        <motion.div
-                          key={task.id}
-                          layout
-                          initial={{ opacity: 0, scale: 0.97 }}
-                          animate={{ opacity: 1, scale: 1 }}
-                          exit={{ opacity: 0, scale: 0.97 }}
-                          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-                          className={`flex h-[68px] items-center gap-3 rounded-2xl border border-dashed bg-[var(--bg-elevated)] px-3 ${
-                            isError
-                              ? "border-[var(--danger)]/60"
-                              : "border-[var(--accent)]/45"
-                          }`}
-                        >
-                          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[var(--bg-subtle)] text-[var(--accent)]">
-                            {task.previewUrl ? (
-                              <img
-                                src={task.previewUrl}
-                                alt=""
-                                className="h-full w-full object-cover opacity-55 blur-[1px]"
-                              />
-                            ) : task.mediaKind === "video" ? (
-                              <Film className="h-5 w-5" strokeWidth={1.6} />
-                            ) : task.mediaKind === "document" ? (
-                              <FileText className="h-5 w-5" strokeWidth={1.6} />
-                            ) : (
-                              <File className="h-5 w-5" strokeWidth={1.6} />
-                            )}
-                          </div>
-
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-xs font-medium text-[var(--ink)]">
-                                {task.name}
-                              </span>
-                              <span
-                                className={`shrink-0 text-[11px] font-semibold tabular-nums ${
-                                  isError ? "text-[var(--danger)]" : "text-[var(--accent)]"
-                                }`}
-                              >
-                                {isError
-                                  ? "Gagal"
-                                  : task.status === "queued"
-                                    ? "Menunggu"
-                                    : `${pct}%`}
-                              </span>
-                            </div>
-                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
-                              <div
-                                className={`h-full rounded-full transition-[width] duration-200 ${
-                                  isError ? "bg-[var(--danger)]" : "bg-[var(--accent)]"
-                                }`}
-                                style={{ width: `${isError ? 100 : Math.max(4, pct)}%` }}
-                              />
-                            </div>
-                          </div>
-
-                          {isError && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void retryFailedUploads(() => void revalidateVault())
-                              }
-                              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-xl bg-[var(--danger-soft)] px-2.5 text-xs font-semibold text-[var(--danger)] transition-opacity hover:opacity-90"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
-                              <span>Coba lagi</span>
-                            </button>
-                          )}
-                        </motion.div>
-                      );
-                    })}
-                  </AnimatePresence>
                 </div>
-              ) : (
+
+                {inlineUploadSummary.activeCount > 0 ? (
+                  <span className="shrink-0 text-xs font-semibold tabular-nums text-[var(--accent)]">
+                    {inlineUploadSummary.avgProgress}%
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void retryFailedUploads(() => void revalidateVault())}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-xl bg-[var(--danger-soft)] px-2.5 text-xs font-semibold text-[var(--danger)] transition-opacity hover:opacity-90"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    <span>Coba lagi</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
                 <div
-                  className="grid w-full"
+                  className={`h-full rounded-full transition-[width] duration-150 ${
+                    inlineUploadSummary.activeCount === 0 && inlineUploadSummary.errorCount > 0
+                      ? "bg-[var(--danger)]"
+                      : "bg-[var(--accent)]"
+                  }`}
                   style={{
-                    gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
-                    gap: `${gap}px`,
+                    width: `${
+                      inlineUploadSummary.activeCount === 0 && inlineUploadSummary.errorCount > 0
+                        ? 100
+                        : Math.max(4, inlineUploadSummary.avgProgress)
+                    }%`,
                   }}
-                >
-                  <AnimatePresence initial={false}>
-                    {activeUploadTasks.map((task) => {
-                      const isError = task.status === "error";
-                      const pct = Math.max(0, Math.min(100, Math.round(task.progress)));
-                      const ringRadius = 18;
-                      const circumference = 2 * Math.PI * ringRadius;
-                      const dashOffset = circumference * (1 - pct / 100);
-                      return (
-                        <motion.div
-                          key={task.id}
-                          layout
-                          initial={{ opacity: 0, scale: 0.94 }}
-                          animate={{ opacity: 1, scale: 1 }}
-                          exit={{ opacity: 0, scale: 0.94 }}
-                          transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                          className={`relative aspect-square overflow-hidden rounded-2xl border border-dashed bg-[var(--bg-elevated)] ${
-                            isError
-                              ? "border-[var(--danger)]/60"
-                              : "border-[var(--accent)]/45"
-                          }`}
-                        >
-                          {task.previewUrl && (
-                            <img
-                              src={task.previewUrl}
-                              alt=""
-                              className="absolute inset-0 h-full w-full scale-105 object-cover opacity-35 blur-[2px]"
-                            />
-                          )}
-
-                          <div
-                            className={`absolute inset-0 flex flex-col items-center justify-center p-2 ${
-                              isError
-                                ? "bg-[var(--danger-soft)]/80 backdrop-blur-[1px]"
-                                : "bg-[var(--bg-surface)]/45 backdrop-blur-[1px]"
-                            }`}
-                          >
-                            {isError ? (
-                              <>
-                                <AlertCircle
-                                  className="h-6 w-6 text-[var(--danger)]"
-                                  strokeWidth={1.8}
-                                />
-                                <span className="mt-1 text-[11px] font-semibold text-[var(--danger)]">
-                                  Gagal unggah
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void retryFailedUploads(() => void revalidateVault())
-                                  }
-                                  className="mt-1.5 inline-flex items-center gap-1 rounded-lg bg-[var(--danger)] px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs transition-opacity hover:opacity-90"
-                                >
-                                  <RotateCcw className="h-3 w-3" strokeWidth={2} />
-                                  <span>Coba lagi</span>
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <div className="relative flex h-12 w-12 items-center justify-center">
-                                  <svg
-                                    className="h-12 w-12 -rotate-90"
-                                    viewBox="0 0 44 44"
-                                    aria-hidden="true"
-                                  >
-                                    <circle
-                                      cx="22"
-                                      cy="22"
-                                      r={ringRadius}
-                                      fill="none"
-                                      stroke="currentColor"
-                                      strokeWidth="3.5"
-                                      className="text-[var(--border-strong)]"
-                                    />
-                                    <circle
-                                      cx="22"
-                                      cy="22"
-                                      r={ringRadius}
-                                      fill="none"
-                                      stroke="currentColor"
-                                      strokeWidth="3.5"
-                                      strokeLinecap="round"
-                                      strokeDasharray={circumference}
-                                      strokeDashoffset={dashOffset}
-                                      className="text-[var(--accent)] transition-[stroke-dashoffset] duration-200"
-                                    />
-                                  </svg>
-                                  <span className="absolute text-[11px] font-semibold tabular-nums text-[var(--ink)]">
-                                    {pct}%
-                                  </span>
-                                </div>
-                                {task.status === "queued" && (
-                                  <span className="mt-0.5 text-[10px] font-medium text-[var(--ink-muted)]">
-                                    Menunggu
-                                  </span>
-                                )}
-                              </>
-                            )}
-                          </div>
-
-                          <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/60 via-black/30 to-transparent px-2 pb-1.5 pt-4">
-                            <p className="truncate text-[11px] font-medium text-white">
-                              {task.name}
-                            </p>
-                          </div>
-                        </motion.div>
-                      );
-                    })}
-                  </AnimatePresence>
-                </div>
-              )}
+                />
+              </div>
             </motion.div>
           )}
         </AnimatePresence>
 
-        {/* Unified virtualized rows: flat OR grouped (Per hari / Per bulan), Grid OR List */}
+        {/* Folders Section (standard views) */}
+        {!isOthersGroupedView && folders.length > 0 && (
+          <section className="mb-5 sm:mb-6">
+            <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-2 sm:gap-3 lg:grid-cols-3 xl:grid-cols-4">
+              {folders.map((folder) => renderFolderCard(folder))}
+            </div>
+          </section>
+        )}
+
+        {/* Unified grid wrapper: per-user collapsible sections on "Pengguna lain" OR virtualized rows */}
         <div
           ref={gridWrapperRef}
           className="w-full"
           style={viewMode === "grid" ? { touchAction: "pan-y" } : undefined}
         >
-          {files.length > 0 && (
-            <div
-              className="relative w-full"
-              style={{ height: `${virtualizer.getTotalSize()}px` }}
-            >
-              {virtualizer.getVirtualItems().map((virtualRow) => {
-                const row = virtualRows[virtualRow.index];
-                if (!row) return null;
-                const topOffset = virtualRow.start - virtualizer.options.scrollMargin;
+          {isOthersGroupedView ? (
+            userSections.length > 0 && (
+              <div className="space-y-5">
+                {userSections.map((section) => {
+                  const isCollapsed = collapsedUserSections.has(section.ownerId);
+                  const avatarInitial = (section.ownerName.trim().charAt(0) || "?").toUpperCase();
+                  const sectionCounts = [
+                    section.folders.length > 0 ? `${section.folders.length} folder` : null,
+                    section.files.length > 0 ? `${section.files.length} file` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" • ");
 
-                if (row.kind === "group-header") {
-                  const group = row.group;
-                  const isCollapsed = collapsedGroups.has(group.key);
+                  return (
+                    <section key={section.ownerId} className="space-y-3">
+                      <button
+                        type="button"
+                        onClick={() => toggleUserSectionCollapsed(section.ownerId)}
+                        aria-expanded={!isCollapsed}
+                        className="glass-pill flex w-full items-center justify-between gap-3 rounded-2xl px-3.5 py-2.5 text-left transition-colors hover:border-[var(--border-strong)]"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-xs font-bold text-[var(--accent)]">
+                            {avatarInitial}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-semibold text-[var(--ink)]">
+                              {section.ownerName}
+                            </div>
+                            {sectionCounts && (
+                              <div className="text-[11px] tabular-nums text-[var(--ink-muted)]">
+                                {sectionCounts}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <ChevronDown
+                          className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
+                            isCollapsed
+                              ? "-rotate-90 text-[var(--ink-muted)]"
+                              : "rotate-0 text-[var(--accent)]"
+                          }`}
+                          strokeWidth={1.8}
+                        />
+                      </button>
+
+                      {!isCollapsed && (
+                        <div className="space-y-3.5">
+                          {section.folders.length > 0 && (
+                            <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-2 sm:gap-3 lg:grid-cols-3 xl:grid-cols-4">
+                              {section.folders.map((folder) => renderFolderCard(folder, true))}
+                            </div>
+                          )}
+
+                          {section.files.length > 0 && (
+                            <div
+                              className="grid w-full"
+                              style={{
+                                gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
+                                gap: `${gap}px`,
+                              }}
+                            >
+                              {section.files.map((file) => (
+                                <MediaTile
+                                  key={file.id}
+                                  file={file}
+                                  selected={selectedFileIds.has(file.id)}
+                                  selectionMode={selectionMode}
+                                  isCut={isCutFile(file.id)}
+                                  isDragging={Boolean(dragging?.fileIds.includes(file.id))}
+                                  canDrag={canWriteFile(file)}
+                                  viewMode={viewMode}
+                                  tileSizePx={tileSizePx}
+                                  onToggleSelect={toggleSelectFile}
+                                  onEnterSelectMode={enterSelectFile}
+                                  onOpen={(f) => {
+                                    if (Date.now() < suppressClickUntilRef.current) return;
+                                    setLightboxFileId(f.id);
+                                  }}
+                                  onPointerDragStart={beginPointerDragForFile}
+                                  onContextMenu={handleFileContextMenu}
+                                />
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })}
+              </div>
+            )
+          ) : (
+            files.length > 0 && (
+              <div
+                className="relative w-full"
+                style={{ height: `${virtualizer.getTotalSize()}px` }}
+              >
+                {virtualizer.getVirtualItems().map((virtualRow) => {
+                  const row = virtualRows[virtualRow.index];
+                  if (!row) return null;
+                  const topOffset = virtualRow.start - virtualizer.options.scrollMargin;
+
+                  if (row.kind === "group-header") {
+                    const group = row.group;
+                    const isCollapsed = collapsedGroups.has(group.key);
+                    return (
+                      <div
+                        key={virtualRow.key}
+                        className="absolute left-0 top-0 w-full py-1"
+                        style={{ height: 52, transform: `translateY(${topOffset}px)` }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleGroupCollapsed(group.key)}
+                          aria-expanded={!isCollapsed}
+                          className="glass-pill flex h-11 w-full items-center justify-between gap-2 rounded-2xl px-3.5 text-left transition-colors hover:border-[var(--border-strong)]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <ChevronDown
+                              className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
+                                isCollapsed
+                                  ? "-rotate-90 text-[var(--ink-muted)]"
+                                  : "rotate-0 text-[var(--accent)]"
+                              }`}
+                              strokeWidth={1.8}
+                            />
+                            <span className="truncate text-sm font-semibold text-[var(--ink)]">
+                              {group.label}
+                            </span>
+                          </div>
+                          <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--ink-muted)]">
+                            {group.files.length} file
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  }
+
                   return (
                     <div
                       key={virtualRow.key}
-                      className="absolute left-0 top-0 w-full py-1"
-                      style={{ height: 52, transform: `translateY(${topOffset}px)` }}
+                      className="absolute left-0 top-0 grid w-full content-start"
+                      style={{
+                        height: fileRowHeight,
+                        transform: `translateY(${topOffset}px)`,
+                        gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
+                        columnGap: `${gap}px`,
+                      }}
                     >
-                      <button
-                        type="button"
-                        onClick={() => toggleGroupCollapsed(group.key)}
-                        aria-expanded={!isCollapsed}
-                        className="glass-pill flex h-11 w-full items-center justify-between gap-2 rounded-2xl px-3.5 text-left transition-colors hover:border-[var(--border-strong)]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <ChevronDown
-                            className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
-                              isCollapsed
-                                ? "-rotate-90 text-[var(--ink-muted)]"
-                                : "rotate-0 text-[var(--accent)]"
-                            }`}
-                            strokeWidth={1.8}
-                          />
-                          <span className="truncate text-sm font-semibold text-[var(--ink)]">
-                            {group.label}
-                          </span>
-                        </div>
-                        <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--ink-muted)]">
-                          {group.files.length} file
-                        </span>
-                      </button>
+                      {row.files.map((file) => (
+                        <MediaTile
+                          key={file.id}
+                          file={file}
+                          selected={selectedFileIds.has(file.id)}
+                          selectionMode={selectionMode}
+                          isCut={isCutFile(file.id)}
+                          isDragging={Boolean(dragging?.fileIds.includes(file.id))}
+                          canDrag={canWriteFile(file)}
+                          viewMode={viewMode}
+                          tileSizePx={tileSizePx}
+                          onToggleSelect={toggleSelectFile}
+                          onEnterSelectMode={enterSelectFile}
+                          onOpen={(f) => {
+                            if (Date.now() < suppressClickUntilRef.current) return;
+                            setLightboxFileId(f.id);
+                          }}
+                          onPointerDragStart={beginPointerDragForFile}
+                          onContextMenu={handleFileContextMenu}
+                        />
+                      ))}
                     </div>
                   );
-                }
-
-                return (
-                  <div
-                    key={virtualRow.key}
-                    className="absolute left-0 top-0 grid w-full content-start"
-                    style={{
-                      height: fileRowHeight,
-                      transform: `translateY(${topOffset}px)`,
-                      gridTemplateColumns: `repeat(${effectiveCols}, minmax(0, 1fr))`,
-                      columnGap: `${gap}px`,
-                    }}
-                  >
-                    {row.files.map((file) => (
-                      <MediaTile
-                        key={file.id}
-                        file={file}
-                        selected={selectedFileIds.has(file.id)}
-                        selectionMode={selectionMode}
-                        isCut={isCutFile(file.id)}
-                        isDragging={Boolean(dragging?.fileIds.includes(file.id))}
-                        canDrag={canWriteFile(file)}
-                        viewMode={viewMode}
-                        tileSizePx={tileSizePx}
-                        onToggleSelect={toggleSelectFile}
-                        onEnterSelectMode={enterSelectFile}
-                        onOpen={(f) => {
-                          if (Date.now() < suppressClickUntilRef.current) return;
-                          setLightboxFileId(f.id);
-                        }}
-                        onPointerDragStart={beginPointerDragForFile}
-                        onContextMenu={handleFileContextMenu}
-                      />
-                    ))}
-                  </div>
-                );
-              })}
-            </div>
+                })}
+              </div>
+            )
           )}
         </div>
 
         {/* Empty State */}
         {!isLoading &&
-          folders.length === 0 &&
-          files.length === 0 &&
+          (isOthersGroupedView ? userSections.length === 0 : folders.length === 0 && files.length === 0) &&
           activeUploadTasks.length === 0 && (
           <div className="glass-surface mt-8 flex flex-col items-center justify-center rounded-2xl border-dashed px-6 py-14 text-center">
             <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
-              {uploadedByUser && isPublicContext ? (
+              {isOthersGroupedView ? (
+                <Users className="h-6 w-6" strokeWidth={1.6} />
+              ) : uploadedByUser && isPublicContext ? (
                 <User className="h-6 w-6" strokeWidth={1.6} />
               ) : (
                 <Folder className="h-6 w-6" strokeWidth={1.6} />
@@ -3520,20 +3656,24 @@ export default function VaultPage() {
             <p className="mt-4 text-base font-semibold text-[var(--ink)]">
               {debouncedSearch
                 ? "Tidak ada hasil"
-                : uploadedByUser && isPublicContext
-                  ? "Tidak ada file dari pengunggah ini"
-                  : "Lokasi masih kosong"}
+                : isOthersGroupedView
+                  ? "Belum ada file dari pengguna lain"
+                  : uploadedByUser && isPublicContext
+                    ? "Tidak ada file dari pengunggah ini"
+                    : "Lokasi masih kosong"}
             </p>
             <p className="mt-1 text-xs text-[var(--ink-muted)]">
-              {uploadedByUser && isPublicContext
-                ? `Belum ada file yang diunggah oleh ${uploadedByUser.displayName}${
-                  debouncedSearch ? ` untuk "${debouncedSearch}"` : ""
-                }`
-                : debouncedSearch
-                  ? "Coba kata kunci lain"
-                  : canUploadHere
-                    ? "Seret foto, file, atau folder ke sini untuk mengunggah"
-                    : "Folder dibagikan oleh keluarga akan muncul di sini"}
+              {isOthersGroupedView
+                ? "Folder dan file milik anggota keluarga lain akan muncul di sini"
+                : uploadedByUser && isPublicContext
+                  ? `Belum ada file yang diunggah oleh ${uploadedByUser.displayName}${
+                    debouncedSearch ? ` untuk "${debouncedSearch}"` : ""
+                  }`
+                  : debouncedSearch
+                    ? "Coba kata kunci lain"
+                    : canUploadHere
+                      ? "Seret foto, file, atau folder ke sini untuk mengunggah"
+                      : "Folder dibagikan oleh keluarga akan muncul di sini"}
             </p>
             {uploadedByUser && isPublicContext ? (
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -3696,6 +3836,7 @@ export default function VaultPage() {
 
       <UploadProgressPill
         liftForBottomDock={totalSelected > 0 || Boolean(clipboard)}
+        hiddenWhenInlineVisible={hideUploadPillForInline}
         onRetryFinished={() => void revalidateVault()}
       />
 

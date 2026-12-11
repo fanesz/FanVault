@@ -22,11 +22,28 @@ type RetryRequestConfig = InternalAxiosRequestConfig & {
   _failoverRetried?: boolean;
 };
 
+const PROACTIVE_REFRESH_MARGIN_MS = 90_000;
+
 let isRefreshing = false;
 let failedRequestsQueue: Array<{
   resolve: (token: string) => void;
   reject: (error: unknown) => void;
 }> = [];
+
+function getJwtExpiryMs(token: string): number | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp)
+      ? payload.exp * 1000
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 function isAuthEndpoint(url?: string): boolean {
   return Boolean(url?.includes("/auth/login") || url?.includes("/auth/refresh"));
@@ -107,6 +124,59 @@ async function refreshAccessTokenRequest(): Promise<string> {
   }
 }
 
+function runDeduplicatedRefresh(): Promise<string> {
+  if (isRefreshing) {
+    return new Promise<string>((resolve, reject) => {
+      failedRequestsQueue.push({ resolve, reject });
+    });
+  }
+
+  isRefreshing = true;
+
+  return refreshAccessTokenRequest()
+    .then((newAccessToken) => {
+      const queue = failedRequestsQueue;
+      failedRequestsQueue = [];
+      queue.forEach((callback) => {
+        callback.resolve(newAccessToken);
+      });
+      return newAccessToken;
+    })
+    .catch((refreshError) => {
+      const queue = failedRequestsQueue;
+      failedRequestsQueue = [];
+      queue.forEach((callback) => {
+        callback.reject(refreshError);
+      });
+      throw refreshError;
+    })
+    .finally(() => {
+      isRefreshing = false;
+    });
+}
+
+export async function ensureFreshAccessToken(options?: {
+  force?: boolean;
+}): Promise<string | null> {
+  const current = getAccessToken();
+  if (!options?.force && current) {
+    const expMs = getJwtExpiryMs(current);
+    if (expMs === null || expMs - Date.now() >= PROACTIVE_REFRESH_MARGIN_MS) {
+      return current;
+    }
+  }
+
+  if (!getRefreshToken()) {
+    return current ?? null;
+  }
+
+  try {
+    return await runDeduplicatedRefresh();
+  } catch {
+    return null;
+  }
+}
+
 export const apiClient: AxiosInstance = axios.create({
   headers: {
     Accept: "application/json",
@@ -169,39 +239,12 @@ apiClient.interceptors.response.use(
     ) {
       originalRequest._retry = true;
 
-      if (isRefreshing) {
-        return new Promise((resolve, reject) => {
-          failedRequestsQueue.push({
-            resolve: (token: string) => {
-              originalRequest.headers.Authorization = `Bearer ${token}`;
-              resolve(apiClient(originalRequest));
-            },
-            reject,
-          });
-        });
-      }
-
-      isRefreshing = true;
-
       try {
-        const newAccessToken = await refreshAccessTokenRequest();
-
-        failedRequestsQueue.forEach((callback) => {
-          callback.resolve(newAccessToken);
-        });
-        failedRequestsQueue = [];
-
+        const newAccessToken = await runDeduplicatedRefresh();
         originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
         return apiClient(originalRequest);
       } catch (refreshError) {
-        failedRequestsQueue.forEach((callback) => {
-          callback.reject(refreshError);
-        });
-        failedRequestsQueue = [];
-
         return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
       }
     }
 
@@ -227,10 +270,10 @@ export async function request<T>(config: AxiosRequestConfig): Promise<APIRespons
 export function buildMediaUrl(
   fileId: string,
   tier: "thumb_sm" | "thumb" | "preview" | "download" | "stream",
-  options?: { inline?: boolean; baseUrl?: string }
+  options?: { inline?: boolean; baseUrl?: string; token?: string }
 ): string {
   const base = options?.baseUrl || useNetworkStore.getState().getActiveUrl();
-  const token = getAccessToken();
+  const token = options?.token || getAccessToken();
   const params = new URLSearchParams();
   if (tier === "thumb_sm") params.set("size", "sm");
   if (token) params.set("token", token);

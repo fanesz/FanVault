@@ -31,7 +31,7 @@ const MODE_OPTIONS: Array<{
 
 export function ShareFolderModal({ folder, onClose }: ShareFolderModalProps) {
   const { user: currentUser } = useAuth();
-  const { data: allUsers = [] } = useInternalUsers();
+  const { data: allUsers = [] } = useInternalUsers(Boolean(folder));
   const { data: permData, isLoading } = useFolderPermissions(folder?.id ?? null);
   const { trigger: savePerms, isMutating } = usePutFolderPermissionsMutation();
 

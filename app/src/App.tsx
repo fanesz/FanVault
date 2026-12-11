@@ -129,7 +129,7 @@ function MobileShareWatcher() {
   return null;
 }
 
-const FOCUS_RECHECK_THROTTLE_MS = 15_000;
+const VISIBILITY_RECHECK_THROTTLE_MS = 15 * 60 * 1000; // 15 minutes
 
 function NetworkWatcher() {
   const probeBestEndpoint = useNetworkStore((s) => s.probeBestEndpoint);
@@ -152,13 +152,14 @@ function NetworkWatcher() {
       void probeBestEndpoint(fetch, { silent: mode !== "offline" });
     };
 
-    const recheckFocusOrVisibility = () => {
+    const recheckOnVisible = () => {
+      if (document.visibilityState !== "visible") return;
       const { isAutoDiscovering, lastCheckedAt, mode } = useNetworkStore.getState();
       if (isAutoDiscovering || mode === "probing") return;
       if (
         mode !== "offline" &&
         lastCheckedAt !== null &&
-        Date.now() - lastCheckedAt < FOCUS_RECHECK_THROTTLE_MS
+        Date.now() - lastCheckedAt < VISIBILITY_RECHECK_THROTTLE_MS
       ) {
         return;
       }
@@ -168,20 +169,12 @@ function NetworkWatcher() {
       });
     };
 
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        recheckFocusOrVisibility();
-      }
-    };
-
     window.addEventListener("online", recheckOnline);
-    window.addEventListener("focus", recheckFocusOrVisibility);
-    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", recheckOnVisible);
 
     return () => {
       window.removeEventListener("online", recheckOnline);
-      window.removeEventListener("focus", recheckFocusOrVisibility);
-      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("visibilitychange", recheckOnVisible);
     };
   }, [discoverLanViaTauri, probeBestEndpoint]);
 

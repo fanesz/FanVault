@@ -36,7 +36,7 @@ export interface ProbeOptions {
 }
 
 const STORAGE_KEY = "fanvault.network";
-const DEFAULT_LOOPBACK_URL = "http://127.0.0.1:7103";
+const DEFAULT_LOOPBACK_URL = "http://192.168.18.100:7103";
 const DEFAULT_DISCOVER_RETRY_MS = 8000;
 const DISCOVER_RETRY_BACKOFF_MS = 500;
 
@@ -48,7 +48,13 @@ function isTauriRuntime(): boolean {
 
 export function isDefaultLoopbackUrl(url: string): boolean {
   const clean = normalizeServerUrl(url);
-  return !clean || clean === DEFAULT_LOOPBACK_URL || clean === "http://localhost:7103";
+  return (
+    !clean ||
+    clean === DEFAULT_LOOPBACK_URL ||
+    clean === "http://127.0.0.1:7103" ||
+    clean === "http://localhost:7103" ||
+    clean === "http://127.0.0.1:3000"
+  );
 }
 
 function sleep(ms: number): Promise<void> {

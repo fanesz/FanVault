@@ -28,6 +28,8 @@ pub async fn resolve_folder_access(
     let mut visited = 0usize;
     let mut target_owner: Option<String> = None;
     let mut effective_folder: Option<FolderNode> = None;
+    let mut chain_ids: Vec<String> = Vec::new();
+    let mut chain_has_owner = false;
 
     while let Some(id) = current_id {
         visited += 1;
@@ -51,6 +53,10 @@ pub async fn resolve_folder_access(
         if target_owner.is_none() {
             target_owner = Some(node.owner_id.clone());
         }
+        if node.owner_id == user.id {
+            chain_has_owner = true;
+        }
+        chain_ids.push(node.id.clone());
 
         if node.access_mode != "inherit" || node.parent_id.is_none() {
             effective_folder = Some(node);
@@ -76,7 +82,7 @@ pub async fn resolve_folder_access(
         None
     };
 
-    let is_owner = target_owner.as_deref() == Some(user.id.as_str());
+    let is_owner = target_owner.as_deref() == Some(user.id.as_str()) || chain_has_owner;
     if user.is_admin() || is_owner {
         return Ok(EffectiveAccess {
             can_read: true,
@@ -87,30 +93,26 @@ pub async fn resolve_folder_access(
         });
     }
 
-    // Check explicit permission on target folder first, then effective inherited folder
-    let perm: Option<(String,)> = if eff.id != folder_id {
-        sqlx::query_as(
-            "SELECT permission FROM folder_permissions WHERE user_id = ? AND folder_id IN (?, ?) ORDER BY CASE WHEN folder_id = ? THEN 0 ELSE 1 END LIMIT 1",
-        )
-        .bind(&user.id)
-        .bind(folder_id)
-        .bind(&eff.id)
-        .bind(folder_id)
-        .fetch_optional(pool)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT permission FROM folder_permissions WHERE user_id = ? AND folder_id = ?",
-        )
-        .bind(&user.id)
-        .bind(folder_id)
-        .fetch_optional(pool)
-        .await?
-    };
+    // Check explicit permissions across ALL visited folders in the chain (closest-first priority)
+    let placeholders = vec!["?"; chain_ids.len()].join(", ");
+    let perm_sql = format!(
+        "SELECT folder_id, permission FROM folder_permissions WHERE user_id = ? AND folder_id IN ({placeholders})"
+    );
+    let mut perm_query = sqlx::query_as::<_, (String, String)>(&perm_sql).bind(&user.id);
+    for cid in &chain_ids {
+        perm_query = perm_query.bind(cid);
+    }
+    let perm_rows: Vec<(String, String)> = perm_query.fetch_all(pool).await?;
+    let perm = chain_ids.iter().find_map(|cid| {
+        perm_rows
+            .iter()
+            .find(|(fid, _)| fid == cid)
+            .map(|(_, p)| p.as_str())
+    });
 
     let (can_read, can_write) = match effective_mode.as_str() {
         "public_write" | "public_read" => (true, true),
-        _ => match perm.as_ref().map(|(p,)| p.as_str()) {
+        _ => match perm {
             Some("write") => (true, true),
             Some("read") => (true, false),
             _ => (false, false),

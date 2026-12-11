@@ -259,7 +259,7 @@ export default function LoginPage() {
               type="text"
               value={draftLocal}
               onChange={(e) => setDraftLocal(e.target.value)}
-              placeholder="http://192.168.1.100:7103"
+              placeholder="http://192.168.18.100:7103"
               className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
             />
           </div>

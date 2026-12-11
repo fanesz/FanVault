@@ -375,7 +375,7 @@ fn simd_image_pipeline_generates_webp_and_thumbhash() {
     let thumb_dim = image::image_dimensions(&thumb_out).unwrap();
     let micro_dim = image::image_dimensions(&micro_out).unwrap();
     let prev_dim = image::image_dimensions(&preview_out).unwrap();
-    assert!(thumb_dim.0 <= 400 && thumb_dim.1 <= 400);
+    assert!(thumb_dim.0 <= 600 && thumb_dim.1 <= 600 && thumb_dim.0 > 400);
     assert!(micro_dim.0 <= 160 && micro_dim.1 <= 160);
     assert!(prev_dim.0 <= 1600 && prev_dim.1 <= 1600);
 }
@@ -463,14 +463,14 @@ async fn micro_thumb_size_sm_serving_and_lazy_generation() {
     let dim = image::load_from_memory(&bytes).unwrap().dimensions();
     assert!(dim.0 <= 160 && dim.1 <= 160, "got {dim:?}");
 
-    // Default thumb stays 400px class
-    let (status, _, bytes400) =
+    // Default thumb is sharp 600px class
+    let (status, _, bytes600) =
         get_bytes(&app, &format!("/v1/files/{file_id}/thumb"), &token).await;
     assert_eq!(status, StatusCode::OK);
-    let dim400 = image::load_from_memory(&bytes400).unwrap().dimensions();
-    assert!(dim400.0 > 160 && dim400.0 <= 400, "got {dim400:?}");
+    let dim600 = image::load_from_memory(&bytes600).unwrap().dimensions();
+    assert!(dim600.0 > 400 && dim600.0 <= 600, "got {dim600:?}");
 
-    // Delete micro-thumb -> lazily regenerated from 400px thumb
+    // Delete micro-thumb -> lazily regenerated from 600px thumb
     std::fs::remove_file(&micro_file).unwrap();
     assert!(!micro_file.exists());
     let (status, ctype, bytes) = get_bytes(&app, &uri, &token).await;
@@ -1974,4 +1974,512 @@ async fn video_stream_endpoint_handles_missing_ffmpeg_and_serves_cached_range() 
     );
     let range_body = range_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(range_body.as_ref(), &cached_bytes[4..=12]);
+}
+
+#[tokio::test]
+async fn other_user_media_access_in_public_and_nested_shared_folders() {
+    let (tmp, app, db) = setup_test_app_with_db().await;
+
+    let (_, admin_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "secret-admin-password" })),
+    )
+    .await;
+    let admin_token = admin_login["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify access token lifetime is 12 hours
+    let claims = fanvault_server::auth::jwt::verify_access_token(
+        &admin_token,
+        "test-secret-fanvault-32-chars-minimum",
+    )
+    .expect("valid jwt");
+    assert_eq!(claims.exp - claims.iat, 12 * 3600);
+
+    // Create User A and User B (both non-admin)
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        "/v1/admin/users",
+        Some(&admin_token),
+        Some(json!({ "username": "usera", "display_name": "User A", "password": "usera123" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, user_b_created) = json_request(
+        &app,
+        Method::POST,
+        "/v1/admin/users",
+        Some(&admin_token),
+        Some(json!({ "username": "userb", "display_name": "User B", "password": "userb123" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let user_b_id = user_b_created["data"]["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (_, a_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "usera", "password": "usera123" })),
+    )
+    .await;
+    let token_a = a_login["data"]["access_token"].as_str().unwrap().to_string();
+
+    let (_, b_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "userb", "password": "userb123" })),
+    )
+    .await;
+    let token_b = b_login["data"]["access_token"].as_str().unwrap().to_string();
+
+    // Build a valid 900x600 PNG image and a dummy MP4 video payload
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(900, 600, |x, y| {
+        Rgba([(x % 255) as u8, (y % 255) as u8, 180, 255])
+    });
+    let mut png_bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let mp4_bytes = b"FAKE-MP4-VIDEO-STREAM-PAYLOAD-0123456789".to_vec();
+
+    // 1. Public root uploads by User A
+    let pub_root_img = upload_test_file(
+        &app,
+        &token_a,
+        "public-root.png",
+        None,
+        "public",
+        png_bytes.clone(),
+    )
+    .await;
+    let pub_root_vid = upload_test_file(
+        &app,
+        &token_a,
+        "public-root.mp4",
+        None,
+        "public",
+        mp4_bytes.clone(),
+    )
+    .await;
+
+    // 2. Public folder uploads by User A
+    let (status, pub_folder) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&token_a),
+        Some(json!({ "name": "Galeri Publik", "access_mode": "public_read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pub_folder_id = pub_folder["data"]["id"].as_str().unwrap().to_string();
+
+    let pub_folder_img = upload_test_file(
+        &app,
+        &token_a,
+        "public-folder.png",
+        Some(&pub_folder_id),
+        "private",
+        png_bytes.clone(),
+    )
+    .await;
+    let pub_folder_vid = upload_test_file(
+        &app,
+        &token_a,
+        "public-folder.mp4",
+        Some(&pub_folder_id),
+        "private",
+        mp4_bytes.clone(),
+    )
+    .await;
+
+    // 3. Nested shared folder hierarchy:
+    // PrivateRoot (private) -> SharedMid (inherit, shared w/ B) -> Child (inherit) -> Grandchild (inherit)
+    let (status, priv_root) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&token_a),
+        Some(json!({ "name": "Root Privat A", "access_mode": "private" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let priv_root_id = priv_root["data"]["id"].as_str().unwrap().to_string();
+
+    let unshared_priv_img = upload_test_file(
+        &app,
+        &token_a,
+        "secret-parent.png",
+        Some(&priv_root_id),
+        "private",
+        png_bytes.clone(),
+    )
+    .await;
+
+    let (status, shared_mid) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&token_a),
+        Some(json!({ "name": "Shared Mid", "parent_id": priv_root_id, "access_mode": "inherit" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let shared_mid_id = shared_mid["data"]["id"].as_str().unwrap().to_string();
+
+    let (status, _) = json_request(
+        &app,
+        Method::PUT,
+        &format!("/v1/folders/{shared_mid_id}/permissions"),
+        Some(&token_a),
+        Some(json!({ "permissions": [{ "user_id": user_b_id, "permission": "read" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, child_folder) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&token_a),
+        Some(json!({ "name": "Child Level", "parent_id": shared_mid_id, "access_mode": "inherit" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let child_id = child_folder["data"]["id"].as_str().unwrap().to_string();
+
+    let (status, grandchild_folder) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&token_a),
+        Some(json!({ "name": "Grandchild Level", "parent_id": child_id, "access_mode": "inherit" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let grandchild_id = grandchild_folder["data"]["id"].as_str().unwrap().to_string();
+
+    let nested_img = upload_test_file(
+        &app,
+        &token_a,
+        "nested-shared.png",
+        Some(&grandchild_id),
+        "private",
+        png_bytes.clone(),
+    )
+    .await;
+    let nested_vid = upload_test_file(
+        &app,
+        &token_a,
+        "nested-shared.mp4",
+        Some(&grandchild_id),
+        "private",
+        mp4_bytes.clone(),
+    )
+    .await;
+
+    // Wait for all 3 accessible images to finish generating thumbnails
+    let image_ids = [
+        pub_root_img["id"].as_str().unwrap().to_string(),
+        pub_folder_img["id"].as_str().unwrap().to_string(),
+        nested_img["id"].as_str().unwrap().to_string(),
+    ];
+    for img_id in &image_ids {
+        let mut ready = false;
+        for _ in 0..100 {
+            let (st,): (String,) =
+                sqlx::query_as("SELECT thumb_status FROM files WHERE id = ?")
+                    .bind(img_id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            if st == "ready" {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ready, "image {img_id} thumbnail did not become ready");
+    }
+
+    // User B can fetch /thumb, /thumb?size=sm, /preview, and /download?inline=1 for all 3 images
+    for img_id in &image_ids {
+        let (st, ctype, thumb_bytes) =
+            get_bytes(&app, &format!("/v1/files/{img_id}/thumb"), &token_b).await;
+        assert_eq!(st, StatusCode::OK, "thumb failed for {img_id}");
+        assert_eq!(ctype.as_deref(), Some("image/webp"));
+        let tdim = image::load_from_memory(&thumb_bytes).unwrap().dimensions();
+        assert!(tdim.0 <= 600 && tdim.0 > 400, "expected 600px thumb, got {tdim:?}");
+
+        let (st, ctype, sm_bytes) =
+            get_bytes(&app, &format!("/v1/files/{img_id}/thumb?size=sm"), &token_b).await;
+        assert_eq!(st, StatusCode::OK, "micro thumb failed for {img_id}");
+        assert_eq!(ctype.as_deref(), Some("image/webp"));
+        let sdim = image::load_from_memory(&sm_bytes).unwrap().dimensions();
+        assert!(sdim.0 <= 160 && sdim.1 <= 160);
+
+        let (st, ctype, _) =
+            get_bytes(&app, &format!("/v1/files/{img_id}/preview"), &token_b).await;
+        assert_eq!(st, StatusCode::OK, "preview failed for {img_id}");
+        assert_eq!(ctype.as_deref(), Some("image/webp"));
+
+        let (st, _, dl_bytes) = get_bytes(
+            &app,
+            &format!("/v1/files/{img_id}/download?inline=1"),
+            &token_b,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "inline download failed for {img_id}");
+        assert_eq!(dl_bytes, png_bytes);
+    }
+
+    // User B can fetch /download?inline=1 (including via ?token= query param) for all 3 videos
+    let video_ids = [
+        pub_root_vid["id"].as_str().unwrap().to_string(),
+        pub_folder_vid["id"].as_str().unwrap().to_string(),
+        nested_vid["id"].as_str().unwrap().to_string(),
+    ];
+    for vid_id in &video_ids {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/files/{vid_id}/download?inline=1&token={token_b}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "video download failed for {vid_id}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), mp4_bytes.as_slice());
+    }
+
+    // Verify image fallback works when stored mime_type is application/octet-stream and variants are missing
+    let fallback_id = &image_ids[2];
+    sqlx::query("UPDATE files SET mime_type = 'application/octet-stream' WHERE id = ?")
+        .bind(fallback_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let hex_id = fallback_id.replace('-', "");
+    let shard = format!("{}/{}", &hex_id[0..2], &hex_id[2..4]);
+    let thumb_disk = tmp
+        .path()
+        .join("storage")
+        .join("thumbs")
+        .join(&shard)
+        .join(format!("{fallback_id}.webp"));
+    let preview_disk = tmp
+        .path()
+        .join("storage")
+        .join("previews")
+        .join(&shard)
+        .join(format!("{fallback_id}.webp"));
+    let _ = std::fs::remove_file(&thumb_disk);
+    let _ = std::fs::remove_file(&preview_disk);
+
+    let (st, ctype, fb_thumb) =
+        get_bytes(&app, &format!("/v1/files/{fallback_id}/thumb"), &token_b).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ctype.as_deref(), Some("image/png"));
+    assert_eq!(fb_thumb, png_bytes);
+
+    let (st, ctype, fb_prev) =
+        get_bytes(&app, &format!("/v1/files/{fallback_id}/preview"), &token_b).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ctype.as_deref(), Some("image/png"));
+    assert_eq!(fb_prev, png_bytes);
+
+    // User B must STILL get 403 Forbidden for User A's unshared PrivateRoot image
+    let unshared_id = unshared_priv_img["id"].as_str().unwrap();
+    let (st, _, _) =
+        get_bytes(&app, &format!("/v1/files/{unshared_id}/download?inline=1"), &token_b).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_others_scope_and_clean_all_scope() {
+    let (_tmp, app) = setup_test_app().await;
+
+    let (_, admin_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "secret-admin-password" })),
+    )
+    .await;
+    let admin_token = admin_login["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create regular User B
+    let (status, _) = json_request(
+        &app,
+        Method::POST,
+        "/v1/admin/users",
+        Some(&admin_token),
+        Some(json!({ "username": "budi", "display_name": "Budi Santoso", "password": "budi1234" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_, budi_login) = json_request(
+        &app,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(json!({ "username": "budi", "password": "budi1234" })),
+    )
+    .await;
+    let budi_token = budi_login["data"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Admin creates own private folder
+    let (status, admin_folder) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&admin_token),
+        Some(json!({ "name": "Privat Admin", "access_mode": "private" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_folder_id = admin_folder["data"]["id"].as_str().unwrap().to_string();
+
+    // User B creates private folder, public folder, private root file, and public root file
+    let (status, budi_priv_folder) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&budi_token),
+        Some(json!({ "name": "Rahasia Budi", "access_mode": "private" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let budi_priv_folder_id = budi_priv_folder["data"]["id"].as_str().unwrap().to_string();
+
+    let (status, budi_pub_folder) = json_request(
+        &app,
+        Method::POST,
+        "/v1/folders",
+        Some(&budi_token),
+        Some(json!({ "name": "Publik Budi", "access_mode": "public_read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let budi_pub_folder_id = budi_pub_folder["data"]["id"].as_str().unwrap().to_string();
+
+    let budi_priv_file = upload_test_file(
+        &app,
+        &budi_token,
+        "catatan-rahasia-budi.txt",
+        None,
+        "private",
+        b"rahasia budi".to_vec(),
+    )
+    .await;
+    let budi_priv_file_id = budi_priv_file["id"].as_str().unwrap().to_string();
+
+    let budi_pub_file = upload_test_file(
+        &app,
+        &budi_token,
+        "pengumuman-budi.txt",
+        None,
+        "public",
+        b"publik budi".to_vec(),
+    )
+    .await;
+    let budi_pub_file_id = budi_pub_file["id"].as_str().unwrap().to_string();
+
+    // Admin GET /v1/folders?scope=all must NOT include Budi's private folder or private file
+    let (status, admin_all) = json_request(
+        &app,
+        Method::GET,
+        "/v1/folders?scope=all",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admin_all["data"]["can_upload_here"], json!(true));
+    let all_folder_ids: Vec<&str> = admin_all["data"]["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(all_folder_ids.contains(&admin_folder_id.as_str()));
+    assert!(all_folder_ids.contains(&budi_pub_folder_id.as_str()));
+    assert!(
+        !all_folder_ids.contains(&budi_priv_folder_id.as_str()),
+        "Admin scope=all must NOT dump other users' private folders"
+    );
+
+    let all_file_ids: Vec<&str> = admin_all["data"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(all_file_ids.contains(&budi_pub_file_id.as_str()));
+    assert!(!all_file_ids.contains(&budi_priv_file_id.as_str()));
+
+    // Admin GET /v1/folders?scope=others returns Budi's folders & files with owner_name
+    let (status, admin_others) = json_request(
+        &app,
+        Method::GET,
+        "/v1/folders?scope=others",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admin_others["data"]["can_upload_here"], json!(false));
+
+    let others_folders = admin_others["data"]["folders"].as_array().unwrap();
+    assert_eq!(others_folders.len(), 2);
+    let priv_folder_entry = others_folders
+        .iter()
+        .find(|f| f["id"].as_str() == Some(budi_priv_folder_id.as_str()))
+        .expect("Budi private folder should appear in scope=others");
+    assert_eq!(priv_folder_entry["owner_name"], json!("Budi Santoso"));
+    assert!(others_folders
+        .iter()
+        .all(|f| f["id"].as_str() != Some(admin_folder_id.as_str())));
+
+    let others_files = admin_others["data"]["files"].as_array().unwrap();
+    assert_eq!(others_files.len(), 2);
+    let priv_file_entry = others_files
+        .iter()
+        .find(|f| f["id"].as_str() == Some(budi_priv_file_id.as_str()))
+        .expect("Budi private file should appear in scope=others");
+    assert_eq!(priv_file_entry["owner_name"], json!("Budi Santoso"));
+
+    // Regular user calling scope=others receives 403 Forbidden
+    let (status, _) = json_request(
+        &app,
+        Method::GET,
+        "/v1/folders?scope=others",
+        Some(&budi_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

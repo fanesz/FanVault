@@ -1,4 +1,4 @@
-export type VaultScope = "all" | "public" | "private" | "shared";
+export type VaultScope = "all" | "public" | "private" | "shared" | "others";
 export type FolderAccessMode = "inherit" | "private" | "public_read" | "public_write";
 export type ItemVisibility = "private" | "public";
 export type MediaKind = "image" | "video" | "document" | "other";

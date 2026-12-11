@@ -351,16 +351,16 @@ pub fn process_media_blocking(
     let rgba_img = img.to_rgba8();
     let src_image = Image::from_vec_u8(orig_w, orig_h, rgba_img.into_raw(), PixelType::U8x4)?;
 
-    // Generate 400px WebP thumbnail first so the grid updates immediately
-    let (thumb_w, thumb_h) = fit_within(orig_w, orig_h, 400);
+    // Generate 600px WebP thumbnail first so the grid updates immediately with sharp quality
+    let (thumb_w, thumb_h) = fit_within(orig_w, orig_h, 600);
     let thumb_buf = resize_rgba(&src_image, thumb_w, thumb_h)?;
-    let thumb_webp = webp::Encoder::from_rgba(&thumb_buf, thumb_w, thumb_h).encode(78.0);
+    let thumb_webp = webp::Encoder::from_rgba(&thumb_buf, thumb_w, thumb_h).encode(84.0);
     write_atomic(thumb_out, &thumb_webp)?;
 
     // Generate 160px micro WebP thumbnail for dense zoomed-out galleries (~2-5 KB)
     let (micro_w, micro_h) = fit_within(orig_w, orig_h, 160);
     let micro_buf = resize_rgba(&src_image, micro_w, micro_h)?;
-    let micro_webp = webp::Encoder::from_rgba(&micro_buf, micro_w, micro_h).encode(72.0);
+    let micro_webp = webp::Encoder::from_rgba(&micro_buf, micro_w, micro_h).encode(74.0);
     write_atomic(micro_thumb_out, &micro_webp)?;
 
     // Generate <= 100px ThumbHash (~25 bytes)
@@ -372,7 +372,7 @@ pub fn process_media_blocking(
     // Generate 1600px WebP preview after thumbnail is ready on disk
     let (prev_w, prev_h) = fit_within(orig_w, orig_h, 1600);
     let preview_buf = resize_rgba(&src_image, prev_w, prev_h)?;
-    let preview_webp = webp::Encoder::from_rgba(&preview_buf, prev_w, prev_h).encode(85.0);
+    let preview_webp = webp::Encoder::from_rgba(&preview_buf, prev_w, prev_h).encode(86.0);
     write_atomic(preview_out, &preview_webp)?;
 
     Ok(Some(ProcessedMediaMeta {
@@ -386,7 +386,7 @@ pub fn process_media_blocking(
     }))
 }
 
-/// Fast path: derive a <=160px micro thumbnail from an existing 400px WebP thumbnail.
+/// Fast path: derive a <=160px micro thumbnail from an existing 600px WebP thumbnail.
 pub fn generate_micro_thumb_from_existing(src_webp: &Path, dst_micro: &Path) -> anyhow::Result<()> {
     let bytes = std::fs::read(src_webp)?;
     let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP)?;
@@ -398,7 +398,7 @@ pub fn generate_micro_thumb_from_existing(src_webp: &Path, dst_micro: &Path) -> 
     let src_image = Image::from_vec_u8(w, h, rgba.into_raw(), PixelType::U8x4)?;
     let (mw, mh) = fit_within(w, h, 160);
     let buf = resize_rgba(&src_image, mw, mh)?;
-    let webp_bytes = webp::Encoder::from_rgba(&buf, mw, mh).encode(72.0);
+    let webp_bytes = webp::Encoder::from_rgba(&buf, mw, mh).encode(74.0);
     write_atomic(dst_micro, &webp_bytes)?;
     Ok(())
 }

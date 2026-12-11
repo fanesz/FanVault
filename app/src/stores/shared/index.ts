@@ -13,4 +13,11 @@ export {
   setRefreshToken,
   setTokens,
 } from "./session";
-export { swrConfig } from "./swr";
+export {
+  AUTH_CHECKED_AT_KEY,
+  clearAllPersistedCaches,
+  readPersistedCache,
+  removePersistedCache,
+  swrConfig,
+  writePersistedCache,
+} from "./swr";

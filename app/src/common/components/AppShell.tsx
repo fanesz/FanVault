@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import {
   BarChart3,
   CopyCheck,
+  FolderSearch,
   Globe,
   HardDrive,
   Layers,
@@ -44,6 +45,7 @@ export type AppNavId =
   | "public"
   | "private"
   | "shared"
+  | "others"
   | "settings"
   | "admin"
   | "trash"
@@ -314,6 +316,26 @@ export function AppShell({
                   </button>
                 );
               })}
+              {user?.role === "admin" && (
+                <button
+                  type="button"
+                  onClick={() => handleLibraryClick("others")}
+                  title="Pengguna lain"
+                  aria-label="Pengguna lain"
+                  className={`flex items-center rounded-xl text-sm font-medium transition-colors ${
+                    sidebarCollapsed
+                      ? "mx-auto h-10 w-10 justify-center"
+                      : "h-9 w-full gap-2.5 px-2.5"
+                  } ${
+                    activeNav === "others"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
+                  }`}
+                >
+                  <FolderSearch className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+                  {!sidebarCollapsed && <span className="truncate">Pengguna lain</span>}
+                </button>
+              )}
             </nav>
           </div>
 
@@ -606,6 +628,23 @@ export function AppShell({
                         </button>
                       );
                     })}
+                    {user?.role === "admin" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileDrawerOpen(false);
+                          handleLibraryClick("others");
+                        }}
+                        className={`flex h-10 w-full items-center gap-2.5 rounded-xl px-2.5 text-sm font-medium transition-colors ${
+                          activeNav === "others"
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
+                        }`}
+                      >
+                        <FolderSearch className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+                        <span className="truncate">Pengguna lain</span>
+                      </button>
+                    )}
                   </nav>
                 </div>
 

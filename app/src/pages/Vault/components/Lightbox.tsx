@@ -7,10 +7,12 @@ import {
   Download,
   FileText,
   Film,
+  ImageOff,
   Info,
   Loader2,
   PencilLine,
   Pin,
+  RefreshCw,
   Trash2,
   X,
   ZoomIn,
@@ -32,8 +34,9 @@ import {
   type FileItem,
   type VaultContentsResponse,
 } from "@stores/index";
+import { ensureFreshAccessToken } from "@stores/shared/client";
 import { formatBytes, formatShortDate } from "@utils/format";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { splitFileName } from "../../../utils/filename";
 
 interface LightboxProps {
@@ -64,7 +67,246 @@ const SWIPE_FLICK_VELOCITY = 0.35; // px/ms
 const SWIPE_DISMISS_THRESHOLD_PX = 105;
 const DOUBLE_TAP_MAX_DELAY_MS = 300;
 const DOUBLE_TAP_MAX_DIST_PX = 36;
-const VIDEO_BLANK_CHECK_MS = 700;
+const SEEN_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
+const recentlySeenMap = new Map<string, number>();
+const VIDEO_BLANK_CHECK_MS = 2000;
+
+interface LightboxVideoPlayerProps {
+  file: FileItem;
+  onDownload: (file: FileItem) => void;
+}
+
+function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
+  const isPresent = useIsPresent();
+  const [mode, setMode] = useState<VideoPlaybackMode>("original");
+  const [transcoding, setTranscoding] = useState(false);
+  const [videoSrc, setVideoSrc] = useState<string | null>(null);
+  const [attemptKey, setAttemptKey] = useState(0);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const blankCheckTimerRef = useRef<number | null>(null);
+  const tokenRetriedRef = useRef(false);
+  const usedTokenRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const clearBlankCheckTimer = useCallback(() => {
+    if (blankCheckTimerRef.current !== null) {
+      window.clearTimeout(blankCheckTimerRef.current);
+      blankCheckTimerRef.current = null;
+    }
+  }, []);
+
+  const releaseVideoElement = useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    try {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const switchToStream = useCallback(() => {
+    clearBlankCheckTimer();
+    setMode((prev) => {
+      if (prev !== "original") return prev;
+      return "stream";
+    });
+    setTranscoding(true);
+  }, [clearBlankCheckTimer]);
+
+  const scheduleBlankVideoCheck = useCallback(
+    (el: HTMLVideoElement) => {
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        clearBlankCheckTimer();
+        return;
+      }
+      if (blankCheckTimerRef.current !== null) return;
+      blankCheckTimerRef.current = window.setTimeout(() => {
+        blankCheckTimerRef.current = null;
+        const currentEl = videoRef.current;
+        if (!currentEl) return;
+        if (currentEl.videoWidth === 0 && currentEl.videoHeight === 0) {
+          switchToStream();
+        }
+      }, VIDEO_BLANK_CHECK_MS);
+    },
+    [clearBlankCheckTimer, switchToStream]
+  );
+
+  // Ensure access token is fresh before setting video src (fast path when fresh, async refresh when expiring)
+  useEffect(() => {
+    if (!isPresent || mode === "unsupported") {
+      setVideoSrc(null);
+      return;
+    }
+
+    let cancelled = false;
+    setVideoSrc(null);
+
+    void ensureFreshAccessToken().then((freshToken) => {
+      if (cancelled) return;
+      usedTokenRef.current = freshToken;
+      const tokenOpt = freshToken ? { token: freshToken } : undefined;
+      const nextSrc =
+        mode === "stream"
+          ? buildMediaUrl(file.id, "stream", tokenOpt)
+          : buildMediaUrl(file.id, "download", { inline: true, ...tokenOpt });
+      setVideoSrc(nextSrc);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [file.id, mode, attemptKey, isPresent]);
+
+  // Critical Android WebView cleanup: immediately abort Range connection & release hardware MediaCodec
+  // on close, file switch (even during exit animation), mode switch, or retry.
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!isPresent) {
+      clearBlankCheckTimer();
+      releaseVideoElement(el);
+      return;
+    }
+    return () => {
+      clearBlankCheckTimer();
+      releaseVideoElement(el);
+    };
+  }, [isPresent, videoSrc, mode, attemptKey, clearBlankCheckTimer, releaseVideoElement]);
+
+  const handleRetry = () => {
+    clearBlankCheckTimer();
+    tokenRetriedRef.current = false;
+    setMode("original");
+    setTranscoding(false);
+    setAttemptKey((k) => k + 1);
+  };
+
+  if (mode === "unsupported") {
+    return (
+      <div
+        data-lightbox-media="true"
+        className="flex max-w-sm flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl"
+      >
+        <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-[var(--accent)]">
+          <Film className="h-7 w-7" strokeWidth={1.6} />
+        </div>
+        <div>
+          <p className="text-base font-semibold text-white">
+            Format video ini belum didukung pemutar bawaan
+          </p>
+          <p className="mt-1.5 text-xs tabular-nums text-white/65">
+            {file.name} • {formatBytes(file.sizeBytes)}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleRetry}
+            className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 text-sm font-semibold text-white transition-colors hover:bg-white/20 active:scale-[0.97]"
+          >
+            <RefreshCw className="h-4 w-4" strokeWidth={1.75} />
+            <span>Coba lagi</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onDownload(file)}
+            className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
+          >
+            <Download className="h-4 w-4" strokeWidth={1.75} />
+            <span>Unduh HD</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-lightbox-media="true"
+      className="relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center"
+    >
+      {videoSrc ? (
+        <video
+          ref={videoRef}
+          key={`${file.id}:${mode}:${attemptKey}`}
+          src={videoSrc}
+          preload="metadata"
+          controls
+          autoPlay
+          playsInline
+          onResize={(e) => {
+            if (e.currentTarget.videoWidth > 0) {
+              clearBlankCheckTimer();
+            }
+          }}
+          onPlaying={(e) => {
+            if (mode === "stream") {
+              setTranscoding(false);
+            } else if (mode === "original") {
+              if (e.currentTarget.videoWidth > 0) {
+                clearBlankCheckTimer();
+              } else {
+                scheduleBlankVideoCheck(e.currentTarget);
+              }
+            }
+          }}
+          onCanPlay={(e) => {
+            if (e.currentTarget.videoWidth > 0) {
+              clearBlankCheckTimer();
+            }
+            if (mode === "stream") {
+              setTranscoding(false);
+            }
+          }}
+          onError={() => {
+            clearBlankCheckTimer();
+            if (mode === "original") {
+              if (!tokenRetriedRef.current) {
+                tokenRetriedRef.current = true;
+                void ensureFreshAccessToken().then((freshToken) => {
+                  if (!mountedRef.current) return;
+                  if (freshToken && freshToken !== usedTokenRef.current) {
+                    setAttemptKey((k) => k + 1);
+                  } else {
+                    switchToStream();
+                  }
+                });
+                return;
+              }
+              switchToStream();
+            } else if (mode === "stream") {
+              setMode("unsupported");
+              setTranscoding(false);
+            }
+          }}
+          className="max-h-[82vh] max-w-[94vw] rounded-xl bg-black"
+        />
+      ) : (
+        <div className="flex h-48 w-64 items-center justify-center rounded-xl bg-black/60">
+          <Loader2 className="h-6 w-6 animate-spin text-white/75" strokeWidth={2} />
+        </div>
+      )}
+      {mode === "stream" && transcoding && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/45">
+          <div className="inline-flex items-center gap-2.5 rounded-full border border-white/15 bg-black/75 px-4 py-2.5 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" strokeWidth={2} />
+            <span>Mengonversi format video agar kompatibel...</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 const SLIDE_VARIANTS = {
   enter: (dir: SlideDirection) => ({
@@ -120,17 +362,14 @@ export function Lightbox({
   const [renaming, setRenaming] = useState(false);
   const [draftStem, setDraftStem] = useState("");
   const [seenAtOverrides, setSeenAtOverrides] = useState<Record<string, number>>({});
-
-  const [videoState, setVideoState] = useState<{
+  const [imageRetryState, setImageRetryState] = useState<{
     fileId: string;
-    mode: VideoPlaybackMode;
-    transcoding: boolean;
-  } | null>(null);
+    count: number;
+    resetting: boolean;
+  }>({ fileId: "", count: 0, resetting: false });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const videoElRef = useRef<HTMLVideoElement | null>(null);
-  const videoCheckTimerRef = useRef<number | null>(null);
   const lastMarkedFileIdRef = useRef<string | null>(null);
   const pendingSeenUpdatesRef = useRef<Map<string, number>>(new Map());
 
@@ -203,37 +442,63 @@ export function Lightbox({
       (activeFile.sizeBytes <= AUTO_ORIGINAL_MAX_BYTES || zoom > 1.05 || Boolean(warmOriginalUrl))
   );
 
-  const { url: previewUrl } = useCachedMedia(
-    isImage && activeFile ? activeFile.id : null,
+  const imageRetrying = Boolean(
+    activeFile && imageRetryState.fileId === activeFile.id && imageRetryState.resetting
+  );
+
+  const { url: previewUrl, status: previewStatus } = useCachedMedia(
+    isImage && activeFile && !imageRetrying ? activeFile.id : null,
     "preview",
     activeFile?.thumbStatus
   );
   const { url: originalUrl, status: originalStatus } = useCachedMedia(
-    shouldLoadOriginal && activeFile ? activeFile.id : null,
+    shouldLoadOriginal && activeFile && !imageRetrying ? activeFile.id : null,
     "original",
     "ready"
   );
   const thumbFallbackUrl =
-    isImage && activeFile ? peekMediaUrl(activeFile.id, "thumb") : null;
+    isImage && activeFile
+      ? (peekMediaUrl(activeFile.id, "thumb") ?? peekMediaUrl(activeFile.id, "thumb_sm"))
+      : null;
   const displayUrl = originalUrl ?? previewUrl ?? thumbFallbackUrl;
+  const imageFailed = Boolean(
+    isImage &&
+      activeFile &&
+      !imageRetrying &&
+      !displayUrl &&
+      previewStatus === "error" &&
+      (!shouldLoadOriginal || originalStatus === "error")
+  );
+
+  const handleRetryImage = useCallback(() => {
+    if (!activeFile) return;
+    setImageRetryState((prev) => ({
+      fileId: activeFile.id,
+      count: prev.fileId === activeFile.id ? prev.count + 1 : 1,
+      resetting: true,
+    }));
+  }, [activeFile]);
+
+  useEffect(() => {
+    if (!imageRetryState.resetting) return;
+    let cancelled = false;
+    void ensureFreshAccessToken()
+      .catch(() => null)
+      .finally(() => {
+        if (!cancelled) {
+          setImageRetryState((prev) => (prev.resetting ? { ...prev, resetting: false } : prev));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageRetryState.resetting, imageRetryState.count]);
 
   const { stem: activeStem, ext: activeExt } = activeFile
     ? splitFileName(activeFile.name)
     : { stem: "", ext: "" };
 
   const infoVisible = infoPinned || infoOpen;
-
-  const videoMode: VideoPlaybackMode =
-    activeFile && videoState?.fileId === activeFile.id ? videoState.mode : "original";
-  const videoTranscoding =
-    activeFile && videoState?.fileId === activeFile.id ? videoState.transcoding : false;
-
-  const clearVideoCheckTimer = useCallback(() => {
-    if (videoCheckTimerRef.current !== null) {
-      window.clearTimeout(videoCheckTimerRef.current);
-      videoCheckTimerRef.current = null;
-    }
-  }, []);
 
   const toggleInfoOpen = useCallback(() => {
     if (infoPinned) {
@@ -248,12 +513,6 @@ export function Lightbox({
     setInfoOpen(false);
     setInfoPinned(false);
   }, []);
-
-  useEffect(() => {
-    return () => {
-      clearVideoCheckTimer();
-    };
-  }, [clearVideoCheckTimer]);
 
   const applyTransform = useCallback(
     (nextZoom: number, nextPan: { x: number; y: number }, smooth: boolean) => {
@@ -357,38 +616,6 @@ export function Lightbox({
   const zoomByFactorRef = useRef(zoomByFactor);
   zoomByFactorRef.current = zoomByFactor;
 
-  const triggerStreamFallback = useCallback(
-    (fileId: string) => {
-      clearVideoCheckTimer();
-      setVideoState((prev) => {
-        if (prev && prev.fileId === fileId && prev.mode !== "original") {
-          return prev;
-        }
-        return { fileId, mode: "stream", transcoding: true };
-      });
-    },
-    [clearVideoCheckTimer]
-  );
-
-  const scheduleBlankVideoCheck = useCallback(
-    (fileId: string, el: HTMLVideoElement) => {
-      if (el.videoWidth > 0 && el.videoHeight > 0) {
-        clearVideoCheckTimer();
-        return;
-      }
-      if (videoCheckTimerRef.current !== null) return;
-      videoCheckTimerRef.current = window.setTimeout(() => {
-        videoCheckTimerRef.current = null;
-        const currentEl = videoElRef.current;
-        if (!currentEl) return;
-        if (currentEl.videoWidth === 0 && currentEl.videoHeight === 0) {
-          triggerStreamFallback(fileId);
-        }
-      }, VIDEO_BLANK_CHECK_MS);
-    },
-    [clearVideoCheckTimer, triggerStreamFallback]
-  );
-
   // Synthetic history entry so Back closes Lightbox instead of leaving the folder route
   useEffect(() => {
     if (isOpen) {
@@ -413,7 +640,6 @@ export function Lightbox({
       };
     }
 
-    clearVideoCheckTimer();
     setInfoOpen(false);
     setSlideDirection(0);
     setSwipeOffset({ x: 0, y: 0 });
@@ -426,21 +652,20 @@ export function Lightbox({
       }
     }
     return undefined;
-  }, [isOpen, clearVideoCheckTimer]);
+  }, [isOpen]);
 
-  // Reset zoom, pan, swipe offsets, video timer, and inline rename whenever active file changes
+  // Reset zoom, pan, swipe offsets, and inline rename whenever active file changes
   useEffect(() => {
     resetZoomAndPan(false);
     setRenaming(false);
     setSwipeOffset({ x: 0, y: 0 });
     setIsSwipeDragging(false);
-    clearVideoCheckTimer();
     hadMultiTouchRef.current = false;
     pinchStateRef.current = null;
     touchPanRef.current = null;
     touchSwipeRef.current = null;
     lastTapRef.current = null;
-  }, [activeId, resetZoomAndPan, clearVideoCheckTimer]);
+  }, [activeId, resetZoomAndPan]);
 
   const flushSeenUpdates = useCallback(() => {
     if (pendingSeenUpdatesRef.current.size === 0) return;
@@ -462,11 +687,14 @@ export function Lightbox({
         });
         return changed ? { ...current, files: nextFiles } : current;
       },
-      { revalidate: true }
+      { revalidate: false }
     );
   }, [mutate]);
 
-  // Record lastSeenAt whenever a file opens in Lightbox (fire-and-forget, deduplicated per open)
+  const activeFileLastSeenAtRef = useRef<number | null>(null);
+  activeFileLastSeenAtRef.current = activeFile?.lastSeenAt ?? null;
+
+  // Record lastSeenAt whenever a file opens in Lightbox (throttled per file for 10m)
   useEffect(() => {
     if (!activeFileId) {
       lastMarkedFileIdRef.current = null;
@@ -476,10 +704,19 @@ export function Lightbox({
     if (lastMarkedFileIdRef.current === activeFileId) return;
     lastMarkedFileIdRef.current = activeFileId;
 
+    const now = Date.now();
+    const recentCached = recentlySeenMap.get(activeFileId) ?? 0;
+    const fileLastSeen = activeFileLastSeenAtRef.current ?? 0;
+    if (now - recentCached < SEEN_COOLDOWN_MS || now - fileLastSeen < SEEN_COOLDOWN_MS) {
+      return;
+    }
+    recentlySeenMap.set(activeFileId, now);
+
     void vaultService
       .markFileSeen(activeFileId)
       .then((res) => {
         const ts = typeof res?.lastSeenAt === "number" ? res.lastSeenAt : Date.now();
+        recentlySeenMap.set(activeFileId, ts);
         pendingSeenUpdatesRef.current.set(activeFileId, ts);
         setSeenAtOverrides((prev) => ({ ...prev, [activeFileId]: ts }));
         if (!isOpenRef.current) {
@@ -1398,7 +1635,42 @@ export function Lightbox({
                             : "cursor-default"
                         }`}
                       >
-                        {!displayUrl ? (
+                        {imageFailed ? (
+                          <div
+                            data-lightbox-media="true"
+                            className="flex max-w-sm flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl"
+                          >
+                            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-[var(--accent)]">
+                              <ImageOff className="h-7 w-7" strokeWidth={1.6} />
+                            </div>
+                            <div>
+                              <p className="text-base font-semibold text-white">
+                                Gagal memuat gambar
+                              </p>
+                              <p className="mt-1.5 text-xs tabular-nums text-white/65">
+                                {activeFile.name} • {formatBytes(activeFile.sizeBytes)}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-center gap-2.5">
+                              <button
+                                type="button"
+                                onClick={handleRetryImage}
+                                className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 text-sm font-semibold text-white transition-colors hover:bg-white/20 active:scale-[0.97]"
+                              >
+                                <RefreshCw className="h-4 w-4" strokeWidth={1.75} />
+                                <span>Coba lagi</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDownload(activeFile)}
+                                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
+                              >
+                                <Download className="h-4 w-4" strokeWidth={1.75} />
+                                <span>Unduh HD</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : !displayUrl ? (
                           <div data-lightbox-media="true" className="inline-flex">
                             <ThumbHashCanvas
                               hash={activeFile.thumbhash}
@@ -1436,98 +1708,11 @@ export function Lightbox({
                         )}
                       </div>
                     ) : activeFile.mediaKind === "video" ? (
-                      videoMode === "unsupported" ? (
-                        <div
-                          data-lightbox-media="true"
-                          className="flex max-w-sm flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl"
-                        >
-                          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-[var(--accent)]">
-                            <Film className="h-7 w-7" strokeWidth={1.6} />
-                          </div>
-                          <div>
-                            <p className="text-base font-semibold text-white">
-                              Format video ini belum didukung pemutar bawaan
-                            </p>
-                            <p className="mt-1.5 text-xs tabular-nums text-white/65">
-                              {activeFile.name} • {formatBytes(activeFile.sizeBytes)}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onDownload(activeFile)}
-                            className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
-                          >
-                            <Download className="h-4 w-4" strokeWidth={1.75} />
-                            <span>Unduh HD</span>
-                          </button>
-                        </div>
-                      ) : (
-                        <div
-                          data-lightbox-media="true"
-                          className="relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center"
-                        >
-                          <video
-                            ref={videoElRef}
-                            key={`${activeFile.id}:${videoMode}`}
-                            src={
-                              videoMode === "stream"
-                                ? buildMediaUrl(activeFile.id, "stream")
-                                : buildMediaUrl(activeFile.id, "download", { inline: true })
-                            }
-                            controls
-                            autoPlay
-                            playsInline
-                            onLoadedMetadata={(e) => {
-                              if (videoMode === "original") {
-                                scheduleBlankVideoCheck(activeFile.id, e.currentTarget);
-                              }
-                            }}
-                            onLoadedData={(e) => {
-                              if (videoMode === "original") {
-                                scheduleBlankVideoCheck(activeFile.id, e.currentTarget);
-                              }
-                            }}
-                            onPlaying={(e) => {
-                              if (videoMode === "original") {
-                                scheduleBlankVideoCheck(activeFile.id, e.currentTarget);
-                              }
-                            }}
-                            onCanPlay={() => {
-                              if (videoMode === "stream") {
-                                setVideoState((prev) =>
-                                  prev && prev.fileId === activeFile.id
-                                    ? { ...prev, transcoding: false }
-                                    : prev
-                                );
-                              }
-                            }}
-                            onError={() => {
-                              clearVideoCheckTimer();
-                              if (videoMode === "original") {
-                                triggerStreamFallback(activeFile.id);
-                              } else if (videoMode === "stream") {
-                                setVideoState({
-                                  fileId: activeFile.id,
-                                  mode: "unsupported",
-                                  transcoding: false,
-                                });
-                              }
-                            }}
-                            className="max-h-[82vh] max-w-[94vw] rounded-xl bg-black"
-                          />
-                          {videoMode === "stream" && videoTranscoding && (
-                            <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/45">
-                              <div className="inline-flex items-center gap-2.5 rounded-full border border-white/15 bg-black/75 px-4 py-2.5 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
-                                <Loader2
-                                  className="h-4 w-4 animate-spin text-[var(--accent)]"
-                                  strokeWidth={2}
-                                />
-                                <span>Mengonversi format video agar kompatibel...</span>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )
+                      <LightboxVideoPlayer
+                        key={activeFile.id}
+                        file={activeFile}
+                        onDownload={onDownload}
+                      />
                     ) : (
                       <div
                         data-lightbox-media="true"

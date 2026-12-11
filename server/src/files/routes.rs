@@ -757,6 +757,16 @@ pub struct ThumbQuery {
     pub size: Option<String>,
 }
 
+fn resolve_image_fallback_mime(stored_mime: &str, filename: &str) -> String {
+    if stored_mime.starts_with("image/") {
+        stored_mime.to_string()
+    } else {
+        mime_guess::from_path(filename)
+            .first_or_octet_stream()
+            .to_string()
+    }
+}
+
 async fn serve_thumb(
     State(state): State<AppState>,
     AuthMediaUser(user): AuthMediaUser,
@@ -805,13 +815,16 @@ async fn serve_thumb(
     // If thumbnail failed or isn't generated yet for a small image, stream original
     if file.thumb_status != "pending" || file.size_bytes < 4 * 1024 * 1024 {
         let orig = original_path(&state.config, &file.storage_rel);
-        if orig.exists() && file.mime_type.starts_with("image/") {
+        let content_type = resolve_image_fallback_mime(&file.mime_type, &file.name);
+        let is_image = content_type.starts_with("image/")
+            || classify_media_kind(&content_type, &file.name) == "image";
+        if orig.exists() && is_image {
             let bytes = tokio::fs::read(orig).await?;
             let is_pending = file.thumb_status == "pending";
             let etag = format!("\"to-{}-{}\"", file.id, &file.sha256[..8.min(file.sha256.len())]);
             return Response::builder()
                 .status(StatusCode::OK)
-                .header(CONTENT_TYPE, file.mime_type)
+                .header(CONTENT_TYPE, content_type)
                 .header(ETAG, etag)
                 .header("x-fanvault-variant", if is_pending { "fallback" } else { "ready" })
                 .header(
@@ -845,13 +858,16 @@ async fn serve_preview(
 
     // Fallback to original image if preview not ready
     let orig = original_path(&state.config, &file.storage_rel);
-    if orig.exists() && file.mime_type.starts_with("image/") {
+    let content_type = resolve_image_fallback_mime(&file.mime_type, &file.name);
+    let is_image = content_type.starts_with("image/")
+        || classify_media_kind(&content_type, &file.name) == "image";
+    if orig.exists() && is_image {
         let bytes = tokio::fs::read(orig).await?;
         let is_pending = file.thumb_status == "pending";
         let etag = format!("\"po-{}-{}\"", file.id, &file.sha256[..8.min(file.sha256.len())]);
         return Response::builder()
             .status(StatusCode::OK)
-            .header(CONTENT_TYPE, file.mime_type)
+            .header(CONTENT_TYPE, content_type)
             .header(ETAG, etag)
             .header("x-fanvault-variant", if is_pending { "fallback" } else { "ready" })
             .header(

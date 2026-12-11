@@ -21,7 +21,7 @@ pub fn sign_access_token(
     secret: &str,
 ) -> anyhow::Result<String> {
     let now = Utc::now();
-    let exp = (now + Duration::minutes(15)).timestamp() as usize;
+    let exp = (now + Duration::hours(12)).timestamp() as usize;
     let iat = now.timestamp() as usize;
     let claims = Claims {
         sub: user_id.to_string(),

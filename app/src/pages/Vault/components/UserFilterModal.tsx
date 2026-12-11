@@ -16,7 +16,7 @@ export function UserFilterModal({
   onSelect,
   onClose,
 }: UserFilterModalProps) {
-  const { data: users = [], isLoading } = useInternalUsers();
+  const { data: users = [], isLoading } = useInternalUsers(open);
   const [search, setSearch] = useState("");
 
   useEffect(() => {

@@ -269,6 +269,9 @@ async fn list_vault_contents(
     Query(query): Query<ListFoldersQuery>,
 ) -> ApiResult<Json<ApiResponse<VaultContentsResponse>>> {
     let scope = query.scope.as_deref().unwrap_or("all");
+    if scope == "others" && !auth_user.is_admin() {
+        return Err(AppError::Forbidden("Khusus admin".to_string()));
+    }
     let search = query
         .q
         .as_deref()
@@ -416,10 +419,18 @@ async fn list_vault_contents(
             .fetch_all(&state.db)
             .await?
         }
-        _ => {
-            // Root folders + folders shared directly whose parent isn't accessible
+        "others" => {
             sqlx::query_as(&format!(
-                "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND (f.parent_id IS NULL OR (f.owner_id != ? AND EXISTS (SELECT 1 FROM folder_permissions fp WHERE fp.folder_id = f.id AND fp.user_id = ?))) ORDER BY f.name COLLATE NOCASE ASC"
+                "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND f.parent_id IS NULL AND f.owner_id != ? ORDER BY u.display_name COLLATE NOCASE ASC, f.name COLLATE NOCASE ASC"
+            ))
+            .bind(&auth_user.id)
+            .fetch_all(&state.db)
+            .await?
+        }
+        _ => {
+            // Root folders that are public or owned by the user, plus folders explicitly shared with the user
+            sqlx::query_as(&format!(
+                "{FOLDER_SELECT_SQL} WHERE f.deleted_at IS NULL AND ((f.parent_id IS NULL AND (f.access_mode IN ('public_read', 'public_write') OR f.owner_id = ?)) OR EXISTS (SELECT 1 FROM folder_permissions fp WHERE fp.folder_id = f.id AND fp.user_id = ?)) ORDER BY f.name COLLATE NOCASE ASC"
             ))
             .bind(&auth_user.id)
             .bind(&auth_user.id)
@@ -463,6 +474,14 @@ async fn list_vault_contents(
             .await?
         }
         "shared" => Vec::new(),
+        "others" => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id IS NULL AND deleted_at IS NULL AND owner_id != ? ORDER BY COALESCE(taken_at, created_at) DESC"
+            ))
+            .bind(&auth_user.id)
+            .fetch_all(&state.db)
+            .await?
+        }
         _ => {
             sqlx::query_as(&format!(
                 "SELECT {FILE_DTO_COLS} FROM files WHERE folder_id IS NULL AND deleted_at IS NULL AND (visibility = 'public' OR owner_id = ?) ORDER BY COALESCE(taken_at, created_at) DESC"
@@ -482,7 +501,7 @@ async fn list_vault_contents(
         breadcrumbs: Vec::new(),
         folders,
         files,
-        can_upload_here: scope != "shared",
+        can_upload_here: scope != "shared" && scope != "others",
     }))
 }
 

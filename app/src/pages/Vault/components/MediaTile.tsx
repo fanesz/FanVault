@@ -38,7 +38,7 @@ export function MediaTile({
   onContextMenu,
 }: MediaTileProps) {
   const isVisual = file.mediaKind === "image" || file.mediaKind === "video";
-  const useMicroThumb = viewMode === "grid" && tileSizePx != null && tileSizePx <= 115;
+  const useMicroThumb = viewMode === "grid" && tileSizePx != null && tileSizePx <= 82;
   const isDense = viewMode === "grid" && tileSizePx != null && tileSizePx < 78;
   const requestedTier = useMicroThumb ? "thumb_sm" : "thumb";
 

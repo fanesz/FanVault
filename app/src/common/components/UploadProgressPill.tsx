@@ -12,6 +12,7 @@ import { AnimatePresence, motion } from "motion/react";
 
 interface UploadProgressPillProps {
   liftForBottomDock?: boolean;
+  hiddenWhenInlineVisible?: boolean;
   onRetryFinished?: () => void;
 }
 
@@ -19,6 +20,7 @@ const IOS_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
 
 export function UploadProgressPill({
   liftForBottomDock = false,
+  hiddenWhenInlineVisible = false,
   onRetryFinished,
 }: UploadProgressPillProps) {
   const tasks = useUploadQueueStore((s) => s.tasks);
@@ -28,7 +30,7 @@ export function UploadProgressPill({
   const retryFailed = useUploadQueueStore((s) => s.retryFailed);
   const mode = useNetworkStore((s) => s.mode);
 
-  if (tasks.length === 0) return null;
+  if (hiddenWhenInlineVisible || tasks.length === 0) return null;
 
   const total = tasks.length;
   const doneCount = tasks.filter((t) => t.status === "done").length;

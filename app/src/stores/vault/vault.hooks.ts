@@ -1,5 +1,11 @@
+import { useEffect } from "react";
 import useSWR, { unstable_serialize, useSWRConfig } from "swr";
-import type { ApiError } from "@stores/shared";
+import {
+  type ApiError,
+  readPersistedCache,
+  removePersistedCache,
+  writePersistedCache,
+} from "@stores/shared";
 import useSWRMutation from "swr/mutation";
 import { evictMedia } from "./mediaCache";
 import { vaultKeys } from "./vault.keys";
@@ -20,19 +26,48 @@ import type {
   VaultScope,
 } from "./vault.types";
 
+const VAULT_CONTENTS_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const FOLDER_TREE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const USERS_CACHE_KEY = "fanvault.cache.users";
+const USERS_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const STORAGE_CACHE_KEY = "fanvault.cache.storage";
+const STORAGE_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+/** Tracks serialized `vault/contents` keys that are currently mounted on-screen. */
+const mountedVaultContentKeys = new Map<string, number>();
+
 export function useVaultContents(
   scope: VaultScope,
   folderId: string | null,
   search: string,
   uploadedBy?: string | null
 ) {
+  const swrKey = vaultKeys.contents(scope, folderId, search, uploadedBy);
+  const serializedKey = unstable_serialize(swrKey);
+
+  useEffect(() => {
+    mountedVaultContentKeys.set(serializedKey, (mountedVaultContentKeys.get(serializedKey) ?? 0) + 1);
+    return () => {
+      const prev = mountedVaultContentKeys.get(serializedKey) ?? 0;
+      if (prev <= 1) {
+        mountedVaultContentKeys.delete(serializedKey);
+      } else {
+        mountedVaultContentKeys.set(serializedKey, prev - 1);
+      }
+    };
+  }, [serializedKey]);
+
   return useSWR<VaultContentsResponse, ApiError>(
-    vaultKeys.contents(scope, folderId, search, uploadedBy),
+    swrKey,
     () => vaultService.listContents(scope, folderId, search, uploadedBy),
     {
       keepPreviousData: true,
+      revalidateIfStale: false,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      dedupingInterval: VAULT_CONTENTS_TTL_MS,
       refreshInterval: (latest) =>
-        latest?.files.some((f) => f.thumbStatus === "pending") ? 1000 : 0,
+        latest?.files.some((f) => f.thumbStatus === "pending") ? 1500 : 0,
     }
   );
 }
@@ -40,40 +75,101 @@ export function useVaultContents(
 export function useFolderTree(enabled = true) {
   return useSWR<FolderTreeNode[], ApiError>(
     enabled ? vaultKeys.tree() : null,
-    () => vaultService.getFolderTree()
+    () => vaultService.getFolderTree(),
+    {
+      revalidateIfStale: false,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      dedupingInterval: FOLDER_TREE_TTL_MS,
+    }
   );
 }
 
-export function useInternalUsers() {
-  return useSWR<InternalUserItem[], ApiError>(vaultKeys.users(), () =>
-    vaultService.listInternalUsers()
+export function useInternalUsers(enabled = true) {
+  const persisted = readPersistedCache<InternalUserItem[]>(USERS_CACHE_KEY, USERS_CACHE_TTL_MS);
+
+  return useSWR<InternalUserItem[], ApiError>(
+    enabled ? vaultKeys.users() : null,
+    async () => {
+      const users = await vaultService.listInternalUsers();
+      writePersistedCache(USERS_CACHE_KEY, users);
+      return users;
+    },
+    {
+      fallbackData: persisted?.data,
+      revalidateOnMount: enabled ? !persisted?.fresh : false,
+      revalidateIfStale: false,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      dedupingInterval: USERS_CACHE_TTL_MS,
+    }
   );
 }
 
 export function useFolderPermissions(folderId: string | null) {
   return useSWR<FolderPermissionsResponse, ApiError>(
     folderId ? vaultKeys.permissions(folderId) : null,
-    () => vaultService.getFolderPermissions(folderId!)
+    () => vaultService.getFolderPermissions(folderId!),
+    {
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+    }
   );
 }
 
 export function useStorageStats() {
-  return useSWR<StorageStats, ApiError>(vaultKeys.storage(), () =>
-    vaultService.getStorageStats()
+  const persisted = readPersistedCache<StorageStats>(STORAGE_CACHE_KEY, STORAGE_CACHE_TTL_MS);
+
+  return useSWR<StorageStats, ApiError>(
+    vaultKeys.storage(),
+    async () => {
+      const stats = await vaultService.getStorageStats();
+      writePersistedCache(STORAGE_CACHE_KEY, stats);
+      return stats;
+    },
+    {
+      fallbackData: persisted?.data,
+      revalidateOnMount: !persisted?.fresh,
+      revalidateIfStale: false,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      dedupingInterval: STORAGE_CACHE_TTL_MS,
+    }
   );
 }
 
 export function useRevalidateVault() {
-  const { mutate } = useSWRConfig();
-  return () =>
-    mutate(
-      (key) =>
-        Array.isArray(key) &&
-        ((key[0] === "vault" &&
-          (key[1] === "contents" || key[1] === "tree" || key[1] === "storage")) ||
-          (key[0] === "admin" &&
-            (key[1] === "duplicates" || key[1] === "insights" || key[1] === "trash")))
+  const { cache, mutate } = useSWRConfig();
+  return () => {
+    removePersistedCache(STORAGE_CACHE_KEY);
+
+    // Evict unmounted cached vault/contents entries so they lazily fetch fresh on next visit
+    // instead of firing background fetches while off-screen or serving stale data later.
+    for (const k of Array.from(cache.keys())) {
+      if (k.includes("\"vault\",\"contents\"") && !mountedVaultContentKeys.has(k)) {
+        cache.delete(k);
+      }
+    }
+
+    return mutate(
+      (key) => {
+        if (!Array.isArray(key)) return false;
+        if (key[0] === "vault" && key[1] === "contents") {
+          return mountedVaultContentKeys.has(unstable_serialize(key));
+        }
+        if (key[0] === "vault" && (key[1] === "tree" || key[1] === "storage")) {
+          return true;
+        }
+        if (
+          key[0] === "admin" &&
+          (key[1] === "duplicates" || key[1] === "insights" || key[1] === "trash")
+        ) {
+          return true;
+        }
+        return false;
+      }
     );
+  };
 }
 
 export function useCreateFolderMutation() {
