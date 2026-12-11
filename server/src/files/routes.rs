@@ -4,7 +4,8 @@ use crate::folders::access::{resolve_file_read_write, resolve_folder_access};
 use crate::folders::routes::{FileDto, FILE_DTO_COLS};
 use crate::media::storage_paths::{
     build_storage_rel, classify_media_kind, copy_file_variants, micro_thumb_path, original_path,
-    preview_path, thumb_path, video_stream_path,
+    preview_path, thumb_path, video_audio_track_path, video_stream_audio_path, video_subtitle_path,
+    video_tracks_cache_path,
 };
 use crate::media::worker::generate_micro_thumb_from_existing;
 use crate::state::AppState;
@@ -98,6 +99,40 @@ pub struct DownloadQuery {
     pub inline: Option<u8>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StreamVideoQuery {
+    pub audio: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAudioTrack {
+    pub index: u32,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub channels: Option<u32>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaSubtitleTrack {
+    pub index: u32,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub text_based: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaTracksResult {
+    pub video_codec: Option<String>,
+    pub video_pix_fmt: Option<String>,
+    pub audio: Vec<MediaAudioTrack>,
+    pub subtitles: Vec<MediaSubtitleTrack>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MarkSeenResult {
     pub last_seen_at: i64,
@@ -113,6 +148,9 @@ pub fn files_router() -> Router<AppState> {
         .route("/{id}/seen", post(mark_file_seen))
         .route("/{id}/thumb", get(serve_thumb))
         .route("/{id}/preview", get(serve_preview))
+        .route("/{id}/tracks", get(get_media_tracks))
+        .route("/{id}/subtitles/{stream_index}", get(serve_video_subtitle))
+        .route("/{id}/audio/{stream_index}", get(serve_video_audio_track))
         .route("/{id}/stream", get(stream_compatible_video))
         .route("/{id}/download", get(download_original))
         .route("/bulk-download", post(bulk_download_zip))
@@ -982,10 +1020,444 @@ async fn download_original(
     serve_file_with_range(&path, &headers, &file.mime_type, Some(&content_disp)).await
 }
 
+fn ffprobe_bin_from_ffmpeg(ffmpeg_bin: &str) -> String {
+    if ffmpeg_bin.ends_with("ffmpeg.exe") {
+        format!("{}ffprobe.exe", &ffmpeg_bin[..ffmpeg_bin.len() - 10])
+    } else if ffmpeg_bin.ends_with("ffmpeg") {
+        format!("{}ffprobe", &ffmpeg_bin[..ffmpeg_bin.len() - 6])
+    } else {
+        "ffprobe".to_string()
+    }
+}
+
+fn is_text_subtitle_codec(codec: &str) -> bool {
+    matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "subrip"
+            | "srt"
+            | "ass"
+            | "ssa"
+            | "webvtt"
+            | "mov_text"
+            | "text"
+            | "sami"
+            | "stl"
+            | "ttml"
+            | "microdvd"
+            | "jacobs"
+            | "mpl2"
+            | "pjs"
+            | "realtext"
+            | "subviewer"
+            | "subviewer1"
+            | "vplayer"
+    )
+}
+
+async fn probe_media_tracks(
+    state: &AppState,
+    file_id: &str,
+    orig_path: &std::path::Path,
+) -> Result<MediaTracksResult, AppError> {
+    let cache_path = video_tracks_cache_path(&state.config, file_id);
+    if let Ok(raw) = tokio::fs::read(&cache_path).await {
+        if let Ok(parsed) = serde_json::from_slice::<MediaTracksResult>(&raw) {
+            return Ok(parsed);
+        }
+    }
+
+    let ffprobe_bin = ffprobe_bin_from_ffmpeg(&state.config.ffmpeg_bin);
+    let output = tokio::process::Command::new(&ffprobe_bin)
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
+        .arg(orig_path)
+        .output()
+        .await;
+
+    let out = match output {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::warn!(
+                file_id = %file_id,
+                stderr = %stderr.chars().take(240).collect::<String>(),
+                "ffprobe failed while reading media tracks"
+            );
+            return Ok(MediaTracksResult {
+                video_codec: None,
+                video_pix_fmt: None,
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+            });
+        }
+        Err(err) => {
+            tracing::warn!(
+                file_id = %file_id,
+                error = %err,
+                "ffprobe unavailable while reading media tracks"
+            );
+            return Ok(MediaTracksResult {
+                video_codec: None,
+                video_pix_fmt: None,
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+            });
+        }
+    };
+
+    let json: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(MediaTracksResult {
+                video_codec: None,
+                video_pix_fmt: None,
+                audio: Vec::new(),
+                subtitles: Vec::new(),
+            });
+        }
+    };
+
+    let mut video_codec: Option<String> = None;
+    let mut video_pix_fmt: Option<String> = None;
+    let mut audio: Vec<MediaAudioTrack> = Vec::new();
+    let mut subtitles: Vec<MediaSubtitleTrack> = Vec::new();
+
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            let codec_type = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+            let index = match s.get("index").and_then(|v| v.as_u64()) {
+                Some(idx) => idx as u32,
+                None => continue,
+            };
+            let codec = s
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let disp = s.get("disposition");
+            let is_default = disp
+                .and_then(|d| d.get("default"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                == 1;
+            let is_forced = disp
+                .and_then(|d| d.get("forced"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                == 1;
+            let attached_pic = disp
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                == 1;
+            let tags = s.get("tags");
+            let language = tags
+                .and_then(|t| t.get("language").or_else(|| t.get("LANGUAGE")))
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("und"));
+            let title = tags
+                .and_then(|t| t.get("title").or_else(|| t.get("TITLE")))
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+
+            match codec_type {
+                "video" if !attached_pic && video_codec.is_none() => {
+                    video_codec = Some(codec);
+                    video_pix_fmt = s
+                        .get("pix_fmt")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.to_string());
+                }
+                "audio" => {
+                    let channels = s.get("channels").and_then(|v| v.as_u64()).map(|c| c as u32);
+                    audio.push(MediaAudioTrack {
+                        index,
+                        codec,
+                        language,
+                        title,
+                        channels,
+                        is_default,
+                    });
+                }
+                "subtitle" => {
+                    let text_based = is_text_subtitle_codec(&codec);
+                    subtitles.push(MediaSubtitleTrack {
+                        index,
+                        codec,
+                        language,
+                        title,
+                        is_default,
+                        is_forced,
+                        text_based,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let result = MediaTracksResult {
+        video_codec,
+        video_pix_fmt,
+        audio,
+        subtitles,
+    };
+
+    if let Some(parent) = cache_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if let Ok(serialized) = serde_json::to_vec(&result) {
+        let _ = tokio::fs::write(&cache_path, serialized).await;
+    }
+
+    Ok(result)
+}
+
+async fn get_media_tracks(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(file_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<MediaTracksResult>>> {
+    let file = load_authorized_file(&state, &auth_user, &file_id, false).await?;
+    if classify_media_kind(&file.mime_type, &file.name) != "video" {
+        return Ok(ApiResponse::ok(MediaTracksResult {
+            video_codec: None,
+            video_pix_fmt: None,
+            audio: Vec::new(),
+            subtitles: Vec::new(),
+        }));
+    }
+    let orig_path = original_path(&state.config, &file.storage_rel);
+    if !orig_path.exists() {
+        return Err(AppError::NotFound("File fisik tidak ditemukan".to_string()));
+    }
+    let tracks = probe_media_tracks(&state, &file.id, &orig_path).await?;
+    Ok(ApiResponse::ok(tracks))
+}
+
+async fn serve_video_subtitle(
+    State(state): State<AppState>,
+    AuthMediaUser(user): AuthMediaUser,
+    Path((file_id, stream_index)): Path<(String, u32)>,
+) -> Result<Response, AppError> {
+    let file = load_authorized_file(&state, &user, &file_id, false).await?;
+    if classify_media_kind(&file.mime_type, &file.name) != "video" {
+        return Err(AppError::BadRequest(
+            "File ini bukan video".to_string(),
+        ));
+    }
+    let orig_path = original_path(&state.config, &file.storage_rel);
+    if !orig_path.exists() {
+        return Err(AppError::NotFound("File fisik tidak ditemukan".to_string()));
+    }
+
+    let sub_path = video_subtitle_path(&state.config, &file.id, stream_index);
+    let cached_ready = tokio::fs::metadata(&sub_path)
+        .await
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+
+    if !cached_ready {
+        let lock_key = format!("{}:sub:{}", file.id, stream_index);
+        let file_lock = {
+            let mut map = state.transcode_locks.lock().await;
+            map.entry(lock_key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = file_lock.lock().await;
+
+        let ready_after_lock = tokio::fs::metadata(&sub_path)
+            .await
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+        if !ready_after_lock {
+            let tracks = probe_media_tracks(&state, &file.id, &orig_path).await?;
+            let sub = tracks
+                .subtitles
+                .iter()
+                .find(|s| s.index == stream_index)
+                .ok_or_else(|| AppError::NotFound("Track subtitle tidak ditemukan".to_string()))?;
+
+            if !sub.text_based {
+                return Err(AppError::BadRequest(format!(
+                    "Subtitle berformat gambar ({}) belum mendukung ekstraksi teks WebVTT",
+                    sub.codec
+                )));
+            }
+
+            if let Some(parent) = sub_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let tmp_vtt = sub_path.with_extension(format!("{}.tmp.vtt", Uuid::now_v7()));
+            let map_arg = format!("0:{stream_index}");
+
+            let output = tokio::process::Command::new(&state.config.ffmpeg_bin)
+                .args(["-y", "-i"])
+                .arg(&orig_path)
+                .args(["-map", &map_arg, "-f", "webvtt"])
+                .arg(&tmp_vtt)
+                .output()
+                .await;
+
+            match output {
+                Ok(out) if out.status.success() => {
+                    if let Err(err) = tokio::fs::rename(&tmp_vtt, &sub_path).await {
+                        let _ = tokio::fs::remove_file(&tmp_vtt).await;
+                        return Err(AppError::Internal(err.into()));
+                    }
+                }
+                Ok(out) => {
+                    let _ = tokio::fs::remove_file(&tmp_vtt).await;
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    tracing::warn!(
+                        file_id = %file.id,
+                        stream_index = stream_index,
+                        stderr = %stderr.chars().take(300).collect::<String>(),
+                        "Failed to extract subtitle track"
+                    );
+                    return Err(AppError::BadRequest(
+                        "Gagal mengekstrak subtitle dari video ini".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_vtt).await;
+                    tracing::warn!(
+                        file_id = %file.id,
+                        error = %err,
+                        "ffmpeg unavailable for subtitle extraction"
+                    );
+                    return Err(AppError::NotImplemented(
+                        "Ekstraksi subtitle tidak tersedia karena ffmpeg tidak terpasang di server"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let bytes = tokio::fs::read(&sub_path).await?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/vtt; charset=utf-8")
+        .header(CACHE_CONTROL, "private, max-age=86400")
+        .body(Body::from(bytes))
+        .map_err(|e| AppError::Internal(e.into()))
+}
+
+async fn serve_video_audio_track(
+    State(state): State<AppState>,
+    AuthMediaUser(user): AuthMediaUser,
+    headers: HeaderMap,
+    Path((file_id, stream_index)): Path<(String, u32)>,
+) -> Result<Response, AppError> {
+    let file = load_authorized_file(&state, &user, &file_id, false).await?;
+    if classify_media_kind(&file.mime_type, &file.name) != "video" {
+        return Err(AppError::BadRequest("File ini bukan video".to_string()));
+    }
+    let orig_path = original_path(&state.config, &file.storage_rel);
+    if !orig_path.exists() {
+        return Err(AppError::NotFound("File fisik tidak ditemukan".to_string()));
+    }
+
+    let audio_path = video_audio_track_path(&state.config, &file.id, stream_index);
+    let cached_ready = tokio::fs::metadata(&audio_path)
+        .await
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+
+    if !cached_ready {
+        let lock_key = format!("{}:audio:{}", file.id, stream_index);
+        let file_lock = {
+            let mut map = state.transcode_locks.lock().await;
+            map.entry(lock_key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = file_lock.lock().await;
+
+        let ready_after_lock = tokio::fs::metadata(&audio_path)
+            .await
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+        if !ready_after_lock {
+            let tracks = probe_media_tracks(&state, &file.id, &orig_path).await?;
+            let track = tracks
+                .audio
+                .iter()
+                .find(|a| a.index == stream_index)
+                .ok_or_else(|| {
+                    AppError::NotFound("Track audio tidak ditemukan pada video ini".to_string())
+                })?;
+
+            if let Some(parent) = audio_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let tmp_m4a = audio_path.with_extension(format!("{}.tmp.m4a", Uuid::now_v7()));
+            let map_arg = format!("0:{stream_index}");
+            let can_copy = track.codec == "aac" && track.channels.unwrap_or(2) <= 2;
+
+            let mut cmd = tokio::process::Command::new(&state.config.ffmpeg_bin);
+            cmd.args(["-y", "-i"])
+                .arg(&orig_path)
+                .args(["-map", &map_arg, "-vn"]);
+
+            if can_copy {
+                cmd.args(["-c:a", "copy"]);
+            } else {
+                cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
+            }
+
+            cmd.args(["-movflags", "+faststart", "-f", "mp4"])
+                .arg(&tmp_m4a);
+
+            match cmd.output().await {
+                Ok(out) if out.status.success() => {
+                    if let Err(err) = tokio::fs::rename(&tmp_m4a, &audio_path).await {
+                        let _ = tokio::fs::remove_file(&tmp_m4a).await;
+                        return Err(AppError::Internal(err.into()));
+                    }
+                }
+                Ok(out) => {
+                    let _ = tokio::fs::remove_file(&tmp_m4a).await;
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    tracing::warn!(
+                        file_id = %file.id,
+                        stream_index = stream_index,
+                        stderr = %stderr.chars().take(300).collect::<String>(),
+                        "Failed to extract audio track"
+                    );
+                    return Err(AppError::BadRequest(
+                        "Gagal mengekstrak track audio dari video ini".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&tmp_m4a).await;
+                    tracing::warn!(
+                        file_id = %file.id,
+                        error = %err,
+                        "ffmpeg unavailable for audio extraction"
+                    );
+                    return Err(AppError::NotImplemented(
+                        "Ekstraksi audio tidak tersedia karena ffmpeg tidak terpasang di server"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    serve_file_with_range(&audio_path, &headers, "audio/mp4", None).await
+}
+
 async fn stream_compatible_video(
     State(state): State<AppState>,
     AuthMediaUser(user): AuthMediaUser,
     headers: HeaderMap,
+    Query(query): Query<StreamVideoQuery>,
     Path(file_id): Path<String>,
 ) -> Result<Response, AppError> {
     let file = load_authorized_file(&state, &user, &file_id, false).await?;
@@ -994,7 +1466,7 @@ async fn stream_compatible_video(
         return Err(AppError::NotFound("File fisik tidak ditemukan".to_string()));
     }
 
-    let stream_path = video_stream_path(&state.config, &file.id);
+    let stream_path = video_stream_audio_path(&state.config, &file.id, query.audio);
     let safe_stem = std::path::Path::new(&file.name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1008,9 +1480,13 @@ async fn stream_compatible_video(
         .unwrap_or(false);
 
     if !cached_ready {
+        let lock_key = match query.audio {
+            Some(idx) => format!("{}:stream:a{idx}", file.id),
+            None => format!("{}:stream:default", file.id),
+        };
         let file_lock = {
             let mut map = state.transcode_locks.lock().await;
-            map.entry(file.id.clone())
+            map.entry(lock_key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
@@ -1027,14 +1503,57 @@ async fn stream_compatible_video(
             }
             let tmp_mp4 = stream_path.with_extension(format!("{}.tmp.mp4", Uuid::now_v7()));
 
-            let output = tokio::process::Command::new(&state.config.ffmpeg_bin)
-                .args(["-y", "-i"])
+            // Probe streams so H.264 8-bit MKV/MOV can be fast-remuxed (-c:v copy) in seconds
+            // instead of doing a slow full video re-encode.
+            let tracks = probe_media_tracks(&state, &file.id, &orig_path).await.ok();
+            let can_copy_video = tracks
+                .as_ref()
+                .map(|t| {
+                    t.video_codec.as_deref() == Some("h264")
+                        && matches!(
+                            t.video_pix_fmt.as_deref(),
+                            None | Some("yuv420p") | Some("yuvj420p")
+                        )
+                })
+                .unwrap_or(false);
+
+            let selected_audio = tracks.as_ref().and_then(|t| match query.audio {
+                Some(idx) => t.audio.iter().find(|a| a.index == idx),
+                None => t
+                    .audio
+                    .iter()
+                    .find(|a| a.is_default)
+                    .or_else(|| t.audio.first()),
+            });
+
+            if let (Some(req_idx), Some(ref t)) = (query.audio, &tracks) {
+                if !t.audio.iter().any(|a| a.index == req_idx) {
+                    return Err(AppError::NotFound(
+                        "Track audio tidak ditemukan pada video ini".to_string(),
+                    ));
+                }
+            }
+
+            let can_copy_audio = selected_audio
+                .map(|a| a.codec == "aac" && a.channels.unwrap_or(2) <= 2)
+                .unwrap_or(false);
+
+            let audio_map = match query.audio {
+                Some(idx) => format!("0:{idx}"),
+                None => selected_audio
+                    .map(|a| format!("0:{}", a.index))
+                    .unwrap_or_else(|| "0:a:0?".to_string()),
+            };
+
+            let mut cmd = tokio::process::Command::new(&state.config.ffmpeg_bin);
+            cmd.args(["-y", "-i"])
                 .arg(&orig_path)
-                .args([
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
+                .args(["-map", "0:v:0", "-map", &audio_map]);
+
+            if can_copy_video {
+                cmd.args(["-c:v", "copy"]);
+            } else {
+                cmd.args([
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -1045,18 +1564,28 @@ async fn stream_compatible_video(
                     "yuv420p",
                     "-vf",
                     "scale='min(1920,iw)':-2",
+                ]);
+            }
+
+            if can_copy_audio {
+                cmd.args(["-c:a", "copy"]);
+            } else {
+                cmd.args(["-c:a", "aac", "-ac", "2", "-b:a", "192k"]);
+            }
+
+            if can_copy_video {
+                cmd.args([
                     "-movflags",
-                    "+faststart",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "128k",
+                    "+frag_keyframe+empty_moov+default_base_moof",
                     "-f",
                     "mp4",
-                ])
-                .arg(&tmp_mp4)
-                .output()
-                .await;
+                ]);
+            } else {
+                cmd.args(["-movflags", "+faststart", "-f", "mp4"]);
+            }
+            cmd.arg(&tmp_mp4);
+
+            let output = cmd.output().await;
 
             match output {
                 Ok(out) if out.status.success() => {

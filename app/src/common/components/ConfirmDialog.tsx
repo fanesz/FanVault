@@ -50,7 +50,7 @@ export function ConfirmDialog() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.2, ease: IOS_EASE }}
-            className="glass-dock relative z-10 w-full max-w-sm rounded-[20px] p-5 text-[var(--ink)]"
+            className="glass-dock relative z-10 w-full max-w-sm overflow-hidden rounded-[20px] p-5 text-[var(--ink)]"
           >
             <div className="flex items-start gap-3">
               {isDanger && (
@@ -61,12 +61,12 @@ export function ConfirmDialog() {
               <div className="min-w-0 flex-1">
                 <h2
                   id="confirm-dialog-title"
-                  className="text-base font-semibold leading-snug text-[var(--ink)]"
+                  className="break-words [overflow-wrap:anywhere] text-base font-semibold leading-snug text-[var(--ink)]"
                 >
                   {options.title}
                 </h2>
                 {options.description && (
-                  <p className="mt-1.5 text-sm leading-relaxed text-[var(--ink-secondary)]">
+                  <p className="mt-1.5 break-words [overflow-wrap:anywhere] text-sm leading-relaxed text-[var(--ink-secondary)]">
                     {options.description}
                   </p>
                 )}

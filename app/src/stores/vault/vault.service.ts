@@ -9,10 +9,12 @@ import type {
   FileItem,
   FolderItem,
   FolderPermissionsResponse,
+  FolderStats,
   FolderTreeNode,
   InitUploadResponse,
   InternalUserItem,
   ItemVisibility,
+  MediaTracksResponse,
   PutPermissionsInput,
   StorageStats,
   UpdateFolderInput,
@@ -109,6 +111,13 @@ class VaultService {
     await this.api.DELETE<null>(`/v1/folders/${folderId}`);
   }
 
+  async getFolderStats(folderId: string): Promise<FolderStats> {
+    return unwrap(
+      await this.api.GET<FolderStats>(`/v1/folders/${folderId}/stats`),
+      "Gagal memuat info detail folder"
+    );
+  }
+
   async bulkDeleteFolders(folderIds: string[]): Promise<{ count: number }> {
     return unwrap(
       await this.api.POST<{ count: number }>("/v1/folders/bulk-delete", { folderIds }),
@@ -192,6 +201,21 @@ class VaultService {
       await this.api.POST<{ lastSeenAt: number }>(`/v1/files/${fileId}/seen`, {}),
       "Gagal mencatat waktu dilihat"
     );
+  }
+
+  async getMediaTracks(fileId: string): Promise<MediaTracksResponse> {
+    return unwrap(
+      await this.api.GET<MediaTracksResponse>(`/v1/files/${fileId}/tracks`),
+      "Gagal memuat daftar track video"
+    );
+  }
+
+  async fetchSubtitleVtt(fileId: string, streamIndex: number): Promise<string> {
+    const res = await apiClient.get<string>(`/v1/files/${fileId}/subtitles/${streamIndex}`, {
+      responseType: "text",
+      timeout: 30_000,
+    });
+    return typeof res.data === "string" ? res.data : String(res.data ?? "");
   }
 
   async getStorageStats(): Promise<StorageStats> {

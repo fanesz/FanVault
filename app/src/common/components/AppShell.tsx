@@ -15,6 +15,7 @@ import {
   PanelLeftOpen,
   Settings,
   Shield,
+  StickyNote,
   Trash2,
   Users,
   X,
@@ -46,6 +47,7 @@ export type AppNavId =
   | "private"
   | "shared"
   | "others"
+  | "notes"
   | "settings"
   | "admin"
   | "trash"
@@ -336,6 +338,37 @@ export function AppShell({
                   {!sidebarCollapsed && <span className="truncate">Pengguna lain</span>}
                 </button>
               )}
+            </nav>
+          </div>
+
+          {/* Aplikasi Section (outside Perpustakaan, extensible for future family apps) */}
+          <div>
+            {sidebarCollapsed ? (
+              <div className="mx-auto mb-2.5 h-px w-7 bg-[var(--border)]" />
+            ) : (
+              <div className="mb-1.5 px-2.5 text-xs font-medium text-[var(--ink-muted)]">
+                Aplikasi
+              </div>
+            )}
+            <nav className="space-y-1">
+              <button
+                type="button"
+                onClick={() => navigate("/notes")}
+                title="Catatan"
+                aria-label="Catatan"
+                className={`flex items-center rounded-xl text-sm font-medium transition-colors ${
+                  sidebarCollapsed
+                    ? "mx-auto h-10 w-10 justify-center"
+                    : "h-9 w-full gap-2.5 px-2.5"
+                } ${
+                  activeNav === "notes"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
+                }`}
+              >
+                <StickyNote className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+                {!sidebarCollapsed && <span className="truncate">Catatan</span>}
+              </button>
             </nav>
           </div>
 
@@ -645,6 +678,30 @@ export function AppShell({
                         <span className="truncate">Pengguna lain</span>
                       </button>
                     )}
+                  </nav>
+                </div>
+
+                {/* Aplikasi */}
+                <div>
+                  <div className="mb-1.5 px-2.5 text-xs font-medium text-[var(--ink-muted)]">
+                    Aplikasi
+                  </div>
+                  <nav className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileDrawerOpen(false);
+                        navigate("/notes");
+                      }}
+                      className={`flex h-10 w-full items-center gap-2.5 rounded-xl px-2.5 text-sm font-medium transition-colors ${
+                        activeNav === "notes"
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink)]"
+                      }`}
+                    >
+                      <StickyNote className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+                      <span className="truncate">Catatan</span>
+                    </button>
                   </nav>
                 </div>
 

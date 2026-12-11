@@ -171,6 +171,7 @@ pub fn router() -> Router<AppState> {
         .route("/bulk-move", post(bulk_move_folders))
         .route("/bulk-copy", post(bulk_copy_folders))
         .route("/{id}", axum::routing::patch(update_folder).delete(delete_folder))
+        .route("/{id}/stats", get(get_folder_stats))
         .route(
             "/{id}/permissions",
             get(get_folder_permissions).put(put_folder_permissions),
@@ -1159,4 +1160,126 @@ async fn put_folder_permissions(
     tx.commit().await?;
 
     get_folder_permissions(State(state), auth_user, Path(folder_id)).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderKindBreakdown {
+    pub kind: String,
+    pub count: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderExtBreakdown {
+    pub ext: String,
+    pub count: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderStatsDto {
+    pub folder_id: String,
+    pub total_bytes: i64,
+    pub total_files: i64,
+    pub total_subfolders: i64,
+    pub by_kind: Vec<FolderKindBreakdown>,
+    pub by_extension: Vec<FolderExtBreakdown>,
+}
+
+async fn get_folder_stats(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(folder_id): Path<String>,
+) -> ApiResult<Json<ApiResponse<FolderStatsDto>>> {
+    let access = resolve_folder_access(&state.db, &auth_user, &folder_id).await?;
+    if !access.can_read {
+        return Err(AppError::Forbidden("Akses folder ditolak".to_string()));
+    }
+
+    let descendant_ids: Vec<(String,)> = sqlx::query_as(
+        r#"
+        WITH RECURSIVE descendants(id) AS (
+            SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL
+            UNION ALL
+            SELECT f.id FROM folders f
+            INNER JOIN descendants d ON f.parent_id = d.id
+            WHERE f.deleted_at IS NULL
+        )
+        SELECT id FROM descendants
+        "#,
+    )
+    .bind(&folder_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    if descendant_ids.is_empty() {
+        return Err(AppError::NotFound("Folder tidak ditemukan".to_string()));
+    }
+
+    let total_subfolders = (descendant_ids.len() as i64).saturating_sub(1);
+
+    let file_rows: Vec<(String, String, i64)> = sqlx::query_as(
+        r#"
+        WITH RECURSIVE descendants(id) AS (
+            SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL
+            UNION ALL
+            SELECT f.id FROM folders f
+            INNER JOIN descendants d ON f.parent_id = d.id
+            WHERE f.deleted_at IS NULL
+        )
+        SELECT name, media_kind, size_bytes
+        FROM files
+        WHERE deleted_at IS NULL
+          AND folder_id IN (SELECT id FROM descendants)
+        "#,
+    )
+    .bind(&folder_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut total_bytes: i64 = 0;
+    let total_files = file_rows.len() as i64;
+    let mut kind_map: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut ext_map: HashMap<String, (i64, i64)> = HashMap::new();
+
+    for (name, media_kind, size_bytes) in file_rows {
+        total_bytes += size_bytes;
+
+        let kind_entry = kind_map.entry(media_kind).or_insert((0, 0));
+        kind_entry.0 += 1;
+        kind_entry.1 += size_bytes;
+
+        let ext = std::path::Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty() && e.len() <= 16)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_else(|| "(tanpa ekstensi)".to_string());
+
+        let ext_entry = ext_map.entry(ext).or_insert((0, 0));
+        ext_entry.0 += 1;
+        ext_entry.1 += size_bytes;
+    }
+
+    let mut by_kind: Vec<FolderKindBreakdown> = kind_map
+        .into_iter()
+        .map(|(kind, (count, bytes))| FolderKindBreakdown { kind, count, bytes })
+        .collect();
+    by_kind.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| b.count.cmp(&a.count)));
+
+    let mut by_extension: Vec<FolderExtBreakdown> = ext_map
+        .into_iter()
+        .map(|(ext, (count, bytes))| FolderExtBreakdown { ext, count, bytes })
+        .collect();
+    by_extension.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| b.count.cmp(&a.count)));
+
+    Ok(ApiResponse::ok(FolderStatsDto {
+        folder_id,
+        total_bytes,
+        total_files,
+        total_subfolders,
+        by_kind,
+        by_extension,
+    }))
 }

@@ -283,7 +283,7 @@ export async function request<T>(config: AxiosRequestConfig): Promise<APIRespons
 export function buildMediaUrl(
   fileId: string,
   tier: "thumb_sm" | "thumb" | "preview" | "download" | "stream",
-  options?: { inline?: boolean; baseUrl?: string; token?: string }
+  options?: { inline?: boolean; baseUrl?: string; token?: string; audio?: number }
 ): string {
   const base = options?.baseUrl || useNetworkStore.getState().getActiveUrl();
   const token = options?.token || getAccessToken();
@@ -291,9 +291,23 @@ export function buildMediaUrl(
   if (tier === "thumb_sm") params.set("size", "sm");
   if (token) params.set("token", token);
   if (tier === "download" && options?.inline) params.set("inline", "1");
+  if (tier === "stream" && options?.audio !== undefined) params.set("audio", String(options.audio));
   const qs = params.toString();
   const endpoint = tier === "thumb_sm" ? "thumb" : tier;
   return `${base}/v1/files/${fileId}/${endpoint}${qs ? `?${qs}` : ""}`;
+}
+
+export function buildAudioTrackUrl(
+  fileId: string,
+  streamIndex: number,
+  options?: { baseUrl?: string; token?: string }
+): string {
+  const base = options?.baseUrl || useNetworkStore.getState().getActiveUrl();
+  const token = options?.token || getAccessToken();
+  const params = new URLSearchParams();
+  if (token) params.set("token", token);
+  const qs = params.toString();
+  return `${base}/v1/files/${fileId}/audio/${streamIndex}${qs ? `?${qs}` : ""}`;
 }
 
 export function buildTrashThumbUrl(fileId: string): string {

@@ -6,12 +6,33 @@ export function formatBytes(bytes: number): string {
   return `${val >= 10 || exp === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[exp]}`;
 }
 
+export function formatExactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 byte";
+  return `${Math.round(bytes).toLocaleString("id-ID")} byte`;
+}
+
 export function formatShortDate(epochMs: number): string {
   try {
     return new Intl.DateTimeFormat("id-ID", {
       day: "numeric",
       month: "short",
       year: "numeric",
+    }).format(new Date(epochMs));
+  } catch {
+    return "";
+  }
+}
+
+export function formatDateTime(epochMs: number): string {
+  try {
+    return new Intl.DateTimeFormat("id-ID", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
     }).format(new Date(epochMs));
   } catch {
     return "";

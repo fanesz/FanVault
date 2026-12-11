@@ -63,6 +63,21 @@ export function MediaTile({
   const [decodedUrl, setDecodedUrl] = useState<string | null>(null);
   const showVisualSlot = isVisual && (Boolean(thumbUrl) || file.thumbStatus === "pending");
   const isLoaded = Boolean(thumbUrl && (effectiveSyncHit || decodedUrl === thumbUrl));
+  const dotIdx = file.name.lastIndexOf(".");
+  const fileExtLabel =
+    dotIdx > 0 && dotIdx < file.name.length - 1
+      ? file.name.slice(dotIdx + 1).toUpperCase().slice(0, 5)
+      : "";
+  const docBadgeClass =
+    fileExtLabel === "PDF"
+      ? "bg-rose-500/15 text-rose-500"
+      : fileExtLabel === "XLSX" || fileExtLabel === "XLS" || fileExtLabel === "CSV"
+        ? "bg-emerald-500/15 text-emerald-500"
+        : fileExtLabel === "DOCX" || fileExtLabel === "DOC"
+          ? "bg-blue-500/15 text-blue-500"
+          : fileExtLabel === "MP3" || fileExtLabel === "M4A" || fileExtLabel === "WAV"
+            ? "bg-purple-500/15 text-purple-500"
+            : "bg-[var(--accent-soft)] text-[var(--accent)]";
 
   const handleImgRef = (el: HTMLImageElement | null) => {
     if (el && thumbUrl && el.complete && el.naturalWidth > 0 && decodedUrl !== thumbUrl) {
@@ -288,11 +303,17 @@ export function MediaTile({
                 <File className="h-6 w-6" strokeWidth={1.6} />
               )}
             </div>
-            {file.mediaKind === "video" && (
+            {file.mediaKind === "video" ? (
               <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
                 Video
               </span>
-            )}
+            ) : fileExtLabel ? (
+              <span
+                className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide ${docBadgeClass}`}
+              >
+                {fileExtLabel}
+              </span>
+            ) : null}
           </div>
           <div className="w-full">
             <p className="truncate text-xs font-medium text-[var(--ink)]">{file.name}</p>

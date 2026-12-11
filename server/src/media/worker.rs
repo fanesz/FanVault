@@ -63,8 +63,10 @@ pub fn spawn_media_worker(db: SqlitePool, config: Arc<AppConfig>) -> MediaWorker
             SELECT id, media_kind, storage_rel
             FROM files
             WHERE deleted_at IS NULL
-              AND media_kind IN ('image', 'video')
-              AND meta_version = 0
+              AND (
+                (media_kind = 'image' AND meta_version = 0)
+                OR (media_kind = 'video' AND meta_version < 2)
+              )
               AND thumb_status != 'pending'
             "#,
         )
@@ -105,7 +107,7 @@ pub fn spawn_media_worker(db: SqlitePool, config: Arc<AppConfig>) -> MediaWorker
                     gps_lat = COALESCE(?, gps_lat),
                     gps_lon = COALESCE(?, gps_lon),
                     duration_ms = COALESCE(?, duration_ms),
-                    meta_version = 1
+                    meta_version = 2
                 WHERE id = ?
                 "#,
             )
@@ -734,6 +736,9 @@ fn parse_ffprobe_duration_ms(val: &Value) -> Option<i64> {
 fn parse_video_creation_time(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     let ts = DateTime::parse_from_rfc3339(trimmed)
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%z"))
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .or_else(|_| DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%z"))
         .map(|dt| dt.timestamp_millis())
         .ok()
         .or_else(|| parse_exif_datetime(trimmed, None))?;
@@ -759,15 +764,22 @@ pub fn parse_ffprobe_json(json: &Value) -> VideoMeta {
 
     let format_tags = format.and_then(|f| f.get("tags")).and_then(Value::as_object);
 
+    // Prioritize Apple QuickTime original capture date (preserved with timezone on iPhone MOV/MP4)
+    // before generic `creation_time` (which iOS/encoders sometimes reset on export).
+    let date_keys = [
+        "com.apple.quicktime.creationdate",
+        "date",
+        "creation_time",
+    ];
     let taken_at = format_tags
-        .and_then(|tags| find_tag_ci(tags, &["creation_time"]))
+        .and_then(|tags| find_tag_ci(tags, &date_keys))
         .and_then(parse_video_creation_time)
         .or_else(|| {
             streams.and_then(|arr| {
                 arr.iter().find_map(|s| {
                     s.get("tags")
                         .and_then(Value::as_object)
-                        .and_then(|t| find_tag_ci(t, &["creation_time"]))
+                        .and_then(|t| find_tag_ci(t, &date_keys))
                         .and_then(parse_video_creation_time)
                 })
             })

@@ -10,9 +10,11 @@ import {
   ImageOff,
   Info,
   Loader2,
+  Moon,
   PencilLine,
   Pin,
   RefreshCw,
+  Sun,
   Trash2,
   X,
   ZoomIn,
@@ -36,8 +38,10 @@ import {
 } from "@stores/index";
 import { ensureFreshAccessToken } from "@stores/shared/client";
 import { formatBytes, formatShortDate } from "@utils/format";
-import { AnimatePresence, motion, useIsPresent } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import { splitFileName } from "../../../utils/filename";
+import { LightboxDocumentPreview } from "./DocumentPreview";
+import { CustomVideoPlayer } from "./VideoPlayer/CustomVideoPlayer";
 
 interface LightboxProps {
   files: FileItem[];
@@ -51,7 +55,6 @@ interface LightboxProps {
 }
 
 type SlideDirection = -1 | 0 | 1;
-type VideoPlaybackMode = "original" | "stream" | "unsupported";
 
 const IOS_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const MIN_ZOOM = 1;
@@ -70,306 +73,6 @@ const DOUBLE_TAP_MAX_DELAY_MS = 300;
 const DOUBLE_TAP_MAX_DIST_PX = 36;
 const SEEN_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
 const recentlySeenMap = new Map<string, number>();
-const VIDEO_BLANK_CHECK_MS = 2000;
-
-interface LightboxVideoPlayerProps {
-  file: FileItem;
-  onDownload: (file: FileItem) => void;
-}
-
-function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
-  const isPresent = useIsPresent();
-  const [mode, setMode] = useState<VideoPlaybackMode>("original");
-  const [transcoding, setTranscoding] = useState(false);
-  const [loadingVideo, setLoadingVideo] = useState(true);
-  const [errorReason, setErrorReason] = useState<string | null>(null);
-  const [videoSrc, setVideoSrc] = useState<string | null>(null);
-  const [attemptKey, setAttemptKey] = useState(0);
-
-  const { url: thumbPosterUrl } = useCachedMedia(file.id, "thumb", file.thumbStatus);
-  const posterUrl = thumbPosterUrl ?? peekMediaUrl(file.id, "thumb_sm");
-  const showLoadingOverlay = !videoSrc || loadingVideo || (mode === "stream" && transcoding);
-
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const blankCheckTimerRef = useRef<number | null>(null);
-  const tokenRetriedRef = useRef(false);
-  const usedTokenRef = useRef<string | null>(null);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const clearBlankCheckTimer = useCallback(() => {
-    if (blankCheckTimerRef.current !== null) {
-      window.clearTimeout(blankCheckTimerRef.current);
-      blankCheckTimerRef.current = null;
-    }
-  }, []);
-
-  const releaseVideoElement = useCallback((el: HTMLVideoElement | null) => {
-    if (!el) return;
-    try {
-      el.pause();
-      el.removeAttribute("src");
-      el.load();
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const switchToStream = useCallback(() => {
-    clearBlankCheckTimer();
-    setMode((prev) => {
-      if (prev !== "original") return prev;
-      return "stream";
-    });
-    setTranscoding(true);
-  }, [clearBlankCheckTimer]);
-
-  const scheduleBlankVideoCheck = useCallback(
-    (el: HTMLVideoElement) => {
-      if (el.videoWidth > 0 && el.videoHeight > 0) {
-        clearBlankCheckTimer();
-        return;
-      }
-      if (blankCheckTimerRef.current !== null) return;
-      blankCheckTimerRef.current = window.setTimeout(() => {
-        blankCheckTimerRef.current = null;
-        const currentEl = videoRef.current;
-        if (!currentEl) return;
-        if (currentEl.videoWidth === 0 && currentEl.videoHeight === 0) {
-          switchToStream();
-        }
-      }, VIDEO_BLANK_CHECK_MS);
-    },
-    [clearBlankCheckTimer, switchToStream]
-  );
-
-  // Ensure access token is fresh before setting video src (fast path when fresh, async refresh when expiring)
-  useEffect(() => {
-    if (!isPresent || mode === "unsupported") {
-      setVideoSrc(null);
-      return;
-    }
-
-    let cancelled = false;
-    setVideoSrc(null);
-    setLoadingVideo(true);
-
-    void ensureFreshAccessToken().then((freshToken) => {
-      if (cancelled) return;
-      usedTokenRef.current = freshToken;
-      const tokenOpt = freshToken ? { token: freshToken } : undefined;
-      const nextSrc =
-        mode === "stream"
-          ? buildMediaUrl(file.id, "stream", tokenOpt)
-          : buildMediaUrl(file.id, "download", { inline: true, ...tokenOpt });
-      setVideoSrc(nextSrc);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [file.id, mode, attemptKey, isPresent]);
-
-  // Critical Android WebView cleanup: immediately abort Range connection & release hardware MediaCodec
-  // on close, file switch (even during exit animation), mode switch, or retry.
-  useEffect(() => {
-    const el = videoRef.current;
-    if (!isPresent) {
-      clearBlankCheckTimer();
-      releaseVideoElement(el);
-      return;
-    }
-    return () => {
-      clearBlankCheckTimer();
-      releaseVideoElement(el);
-    };
-  }, [isPresent, videoSrc, mode, attemptKey, clearBlankCheckTimer, releaseVideoElement]);
-
-  const handleRetry = () => {
-    clearBlankCheckTimer();
-    tokenRetriedRef.current = false;
-    setMode("original");
-    setTranscoding(false);
-    setLoadingVideo(true);
-    setErrorReason(null);
-    setAttemptKey((k) => k + 1);
-  };
-
-  if (mode === "unsupported") {
-    return (
-      <div
-        data-lightbox-media="true"
-        className="flex max-w-sm flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl"
-      >
-        <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 text-[var(--accent)]">
-          <Film className="h-7 w-7" strokeWidth={1.6} />
-        </div>
-        <div>
-          <p className="text-base font-semibold text-white">
-            Video gagal diputar
-          </p>
-          <p className="mt-1.5 text-xs tabular-nums text-white/65">
-            {file.name} • {formatBytes(file.sizeBytes)}
-          </p>
-          {errorReason && (
-            <p className="mt-1 text-[11px] text-white/50">{errorReason}</p>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center justify-center gap-2.5">
-          <button
-            type="button"
-            onClick={handleRetry}
-            className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 text-sm font-semibold text-white transition-colors hover:bg-white/20 active:scale-[0.97]"
-          >
-            <RefreshCw className="h-4 w-4" strokeWidth={1.75} />
-            <span>Coba lagi</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onDownload(file)}
-            className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] active:scale-[0.97]"
-          >
-            <Download className="h-4 w-4" strokeWidth={1.75} />
-            <span>Unduh HD</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      data-lightbox-media="true"
-      className={
-        showLoadingOverlay
-          ? "relative flex h-[min(52vh,340px)] w-[min(88vw,520px)] items-center justify-center overflow-hidden rounded-2xl bg-zinc-950 shadow-2xl ring-1 ring-white/10"
-          : "relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/10"
-      }
-    >
-      {videoSrc && (
-        <video
-          ref={videoRef}
-          key={`${file.id}:${mode}:${attemptKey}`}
-          src={videoSrc}
-          poster={posterUrl ?? undefined}
-          preload="metadata"
-          controls={!showLoadingOverlay}
-          autoPlay
-          playsInline
-          onLoadedData={() => {
-            setLoadingVideo(false);
-          }}
-          onLoadedMetadata={() => {
-            setLoadingVideo(false);
-          }}
-          onResize={(e) => {
-            if (e.currentTarget.videoWidth > 0) {
-              clearBlankCheckTimer();
-              setLoadingVideo(false);
-            }
-          }}
-          onPlaying={(e) => {
-            setLoadingVideo(false);
-            if (mode === "stream") {
-              setTranscoding(false);
-            } else if (mode === "original") {
-              if (e.currentTarget.videoWidth > 0) {
-                clearBlankCheckTimer();
-              } else {
-                scheduleBlankVideoCheck(e.currentTarget);
-              }
-            }
-          }}
-          onCanPlay={(e) => {
-            setLoadingVideo(false);
-            if (e.currentTarget.videoWidth > 0) {
-              clearBlankCheckTimer();
-            }
-            if (mode === "stream") {
-              setTranscoding(false);
-            }
-          }}
-          onError={(e) => {
-            clearBlankCheckTimer();
-            const mediaErr = e.currentTarget.error;
-            const reasonText =
-              mediaErr?.code === 2
-                ? "Koneksi ke server terputus saat memuat video"
-                : mediaErr?.code === 3
-                  ? "Codec video tidak dapat didekode perangkat"
-                  : mediaErr?.code === 4
-                    ? "Format atau sumber video tidak didukung / ditolak server"
-                    : "Gagal memuat stream video";
-            if (mode === "original") {
-              if (!tokenRetriedRef.current) {
-                tokenRetriedRef.current = true;
-                void ensureFreshAccessToken().then((freshToken) => {
-                  if (!mountedRef.current) return;
-                  if (freshToken && freshToken !== usedTokenRef.current) {
-                    setAttemptKey((k) => k + 1);
-                  } else {
-                    switchToStream();
-                  }
-                });
-                return;
-              }
-              switchToStream();
-            } else if (mode === "stream") {
-              setErrorReason(reasonText);
-              setMode("unsupported");
-              setTranscoding(false);
-              setLoadingVideo(false);
-            }
-          }}
-          className={
-            showLoadingOverlay
-              ? "pointer-events-none absolute inset-0 h-full w-full opacity-0"
-              : "block max-h-[82vh] max-w-[94vw] rounded-2xl bg-black opacity-100 transition-opacity duration-300"
-          }
-        />
-      )}
-
-      {showLoadingOverlay && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden rounded-2xl bg-zinc-950">
-          {posterUrl ? (
-            <img
-              src={posterUrl}
-              alt=""
-              aria-hidden="true"
-              className="absolute inset-0 h-full w-full scale-105 object-cover opacity-45 blur-md"
-            />
-          ) : file.thumbhash ? (
-            <ThumbHashCanvas
-              hash={file.thumbhash}
-              className="absolute inset-0 h-full w-full scale-105 object-cover opacity-55 blur-md"
-            />
-          ) : null}
-          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/35 to-black/50" />
-          <div className="relative z-10 flex max-w-[85%] flex-col items-center justify-center gap-2 text-center">
-            <div className="inline-flex items-center justify-center gap-2 rounded-full border border-white/15 bg-black/65 px-4 py-2 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" strokeWidth={2.2} />
-              <span className="truncate">
-                {mode === "stream" && transcoding
-                  ? "Mengonversi video..."
-                  : "Memuat video..."}
-              </span>
-            </div>
-            <span className="text-[11px] font-medium tabular-nums text-white/65">
-              {formatBytes(file.sizeBytes)}
-            </span>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 function AdjacentSlidePreview({
   file,
   side,
@@ -489,6 +192,11 @@ export function Lightbox({
 
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoPinned, setInfoPinned] = useState(false);
+  const [docPreviewTheme, setDocPreviewTheme] = useState<"dark" | "light">(() =>
+    typeof document !== "undefined" && document.documentElement.classList.contains("dark")
+      ? "dark"
+      : "light"
+  );
 
   const [renaming, setRenaming] = useState(false);
   const [draftStem, setDraftStem] = useState("");
@@ -504,6 +212,7 @@ export function Lightbox({
   }>({ fileId: "", urls: [] });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const swipeTrackRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const lastMarkedFileIdRef = useRef<string | null>(null);
   const pendingSeenUpdatesRef = useRef<Map<string, number>>(new Map());
@@ -773,8 +482,10 @@ export function Lightbox({
         swipeCommitTimerRef.current = null;
       }
 
-      const stageWidth = stageRef.current?.clientWidth || window.innerWidth || 360;
-      const travelX = (stageWidth + 16) * (direction === -1 ? 1 : -1);
+      // Measure the exact inner swipeTrack width (matches AdjacentSlidePreview's calc(100% + 16px) with 0px overshoot)
+      const trackWidth =
+        swipeTrackRef.current?.clientWidth || stageRef.current?.clientWidth || window.innerWidth || 360;
+      const travelX = (trackWidth + 16) * (direction === -1 ? 1 : -1);
 
       // Smoothly glide the 3-slide track until the adjacent photo is dead-center
       setIsSwipeDragging(false);
@@ -788,7 +499,9 @@ export function Lightbox({
         setSwipeOffset({ x: 0, y: 0 });
         onSelectId(target.id);
         window.requestAnimationFrame(() => {
-          setIsSwipeDragging(false);
+          window.requestAnimationFrame(() => {
+            setIsSwipeDragging(false);
+          });
         });
       }, 215);
     },
@@ -845,6 +558,9 @@ export function Lightbox({
       // and immediately closes Lightbox).
       backdropPointerDownRef.current = false;
       suppressBackdropClickUntilRef.current = Date.now() + 450;
+      setDocPreviewTheme(
+        document.documentElement.classList.contains("dark") ? "dark" : "light"
+      );
 
       if (!pushedHistoryRef.current) {
         window.history.pushState({ fanvaultLightbox: true }, "");
@@ -1002,8 +718,8 @@ export function Lightbox({
     if (!activeFile || !stageEl) return;
 
     const handleWheel = (e: WheelEvent) => {
-      e.preventDefault();
       if (!isImage || e.deltaY === 0) return;
+      e.preventDefault();
 
       const step = Math.min(2, Math.max(0.35, Math.abs(e.deltaY) / 100));
       const factor = Math.pow(WHEEL_ZOOM_FACTOR, step);
@@ -1057,7 +773,7 @@ export function Lightbox({
       }
 
       if (e.touches.length !== 1) return;
-      if (target?.closest("button, a, input, video")) return;
+      if (target?.closest("button, a, input, video, [data-no-lightbox-swipe]")) return;
 
       const touch = e.touches[0];
 
@@ -1403,9 +1119,13 @@ export function Lightbox({
         }
         return;
       }
-      if (e.key === "Escape") requestClose();
-      if (e.key === "ArrowLeft" && hasPrev) navigatePrev();
-      if (e.key === "ArrowRight" && hasNext) navigateNext();
+      if (e.key === "Escape") {
+        if (document.fullscreenElement) return;
+        requestClose();
+      }
+      const isVideo = activeFile.mediaKind === "video";
+      if (e.key === "ArrowLeft" && hasPrev && (!isVideo || e.shiftKey)) navigatePrev();
+      if (e.key === "ArrowRight" && hasNext && (!isVideo || e.shiftKey)) navigateNext();
       if (e.key === "i" || e.key === "I") toggleInfoOpen();
       if (isImage) {
         if (e.key === "+" || e.key === "=") zoomByFactor(BUTTON_ZOOM_FACTOR, true);
@@ -1768,6 +1488,36 @@ export function Lightbox({
                   </div>
                 )}
 
+                {!isImage && activeFile.mediaKind !== "video" && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDocPreviewTheme((t) => (t === "dark" ? "light" : "dark"))
+                    }
+                    aria-label={
+                      docPreviewTheme === "dark"
+                        ? "Ubah pratinjau ke mode terang"
+                        : "Ubah pratinjau ke mode gelap"
+                    }
+                    title={
+                      docPreviewTheme === "dark"
+                        ? "Pratinjau mode terang (sementara)"
+                        : "Pratinjau mode gelap (sementara)"
+                    }
+                    className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors sm:h-10 sm:w-10 ${
+                      docPreviewTheme === "light"
+                        ? "bg-amber-400/25 text-amber-200 hover:bg-amber-400/35"
+                        : "bg-white/10 text-white hover:bg-white/20"
+                    }`}
+                  >
+                    {docPreviewTheme === "dark" ? (
+                      <Sun className="h-[18px] w-[18px]" strokeWidth={1.75} />
+                    ) : (
+                      <Moon className="h-[18px] w-[18px]" strokeWidth={1.75} />
+                    )}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={toggleInfoOpen}
@@ -1847,10 +1597,10 @@ export function Lightbox({
 
               <AnimatePresence mode="popLayout" custom={slideDirection} initial={false}>
                 <motion.div
-                  key={activeFile.id}
+                  key={slideDirection === 0 ? "swipe-stable" : activeFile.id}
                   custom={slideDirection}
                   variants={SLIDE_VARIANTS}
-                  initial="enter"
+                  initial={slideDirection === 0 ? false : "enter"}
                   animate="center"
                   exit="exit"
                   transition={
@@ -1864,6 +1614,7 @@ export function Lightbox({
                   className="relative flex h-full w-full items-center justify-center"
                 >
                   <div
+                    ref={swipeTrackRef}
                     style={{
                       transform:
                         swipeOffset.x !== 0 || swipeOffset.y !== 0
@@ -1943,7 +1694,7 @@ export function Lightbox({
                             data-lightbox-media="true"
                             src={displayUrl}
                             alt={activeFile.name}
-                            decoding="async"
+                            decoding={displayUrl.startsWith("blob:") ? "sync" : "async"}
                             draggable={false}
                             onError={() => {
                               const brokenUrl = displayUrl;
@@ -1980,35 +1731,19 @@ export function Lightbox({
                         )}
                       </div>
                     ) : activeFile.mediaKind === "video" ? (
-                      <LightboxVideoPlayer
+                      <CustomVideoPlayer
                         key={activeFile.id}
                         file={activeFile}
+                        keyboardDisabled={renaming}
                         onDownload={onDownload}
                       />
                     ) : (
-                      <div
-                        data-lightbox-media="true"
-                        className="flex flex-col items-center gap-4 rounded-2xl border border-white/15 bg-white/10 p-8 text-center backdrop-blur-xl"
-                      >
-                        <FileText
-                          className="h-12 w-12 text-[var(--accent)]"
-                          strokeWidth={1.5}
-                        />
-                        <div>
-                          <p className="text-base font-semibold">{activeFile.name}</p>
-                          <p className="mt-1 text-sm tabular-nums text-white/70">
-                            {formatBytes(activeFile.sizeBytes)}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => onDownload(activeFile)}
-                          className="inline-flex h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-white"
-                        >
-                          <Download className="h-4 w-4" />
-                          <span>Unduh file</span>
-                        </button>
-                      </div>
+                      <LightboxDocumentPreview
+                        key={activeFile.id}
+                        file={activeFile}
+                        previewTheme={docPreviewTheme}
+                        onDownload={onDownload}
+                      />
                     )}
                   </div>
                 </motion.div>

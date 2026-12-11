@@ -1,6 +1,6 @@
 export { default as API } from "./api";
 export { ApiError, getApiErrorMessage } from "./apiError";
-export { apiClient, buildMediaUrl, buildTrashThumbUrl, request } from "./client";
+export { apiClient, buildAudioTrackUrl, buildMediaUrl, buildTrashThumbUrl, request } from "./client";
 export {
   clearAccessToken,
   clearSession,

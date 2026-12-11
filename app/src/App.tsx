@@ -13,6 +13,7 @@ import DuplicatesPage from "@pages/Admin/DuplicatesPage";
 import InsightsPage from "@pages/Admin/InsightsPage";
 import TrashPage from "@pages/Admin/TrashPage";
 import LoginPage from "@pages/Login";
+import NotesPage from "@pages/Notes";
 import SettingsPage from "@pages/Settings";
 import SharePage from "@pages/Share";
 import VaultPage from "@pages/Vault";
@@ -214,6 +215,14 @@ export default function App() {
               element={
                 <ProtectedRoute>
                   <VaultPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/notes"
+              element={
+                <ProtectedRoute>
+                  <NotesPage />
                 </ProtectedRoute>
               }
             />

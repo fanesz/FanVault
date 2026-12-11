@@ -141,3 +141,50 @@ export interface StorageStats {
   diskFreeBytes?: number;
   diskUsedBytes?: number;
 }
+
+export interface FolderKindBreakdown {
+  kind: MediaKind;
+  count: number;
+  bytes: number;
+}
+
+export interface FolderExtBreakdown {
+  ext: string;
+  count: number;
+  bytes: number;
+}
+
+export interface FolderStats {
+  folderId: string;
+  totalBytes: number;
+  totalFiles: number;
+  totalSubfolders: number;
+  byKind: FolderKindBreakdown[];
+  byExtension: FolderExtBreakdown[];
+}
+
+export interface MediaAudioTrack {
+  index: number;
+  codec: string;
+  language: string | null;
+  title: string | null;
+  channels: number | null;
+  isDefault: boolean;
+}
+
+export interface MediaSubtitleTrack {
+  index: number;
+  codec: string;
+  language: string | null;
+  title: string | null;
+  isDefault: boolean;
+  isForced: boolean;
+  textBased: boolean;
+}
+
+export interface MediaTracksResponse {
+  videoCodec: string | null;
+  videoPixFmt: string | null;
+  audio: MediaAudioTrack[];
+  subtitles: MediaSubtitleTrack[];
+}

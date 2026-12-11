@@ -6,6 +6,7 @@ pub mod files;
 pub mod folders;
 pub mod mdns;
 pub mod media;
+pub mod notes;
 pub mod state;
 pub mod trash;
 pub mod users;
@@ -66,7 +67,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/storage", get(trash::get_storage_stats))
         .nest("/folders", folders::routes::router())
         .nest("/files", files::routes::files_router())
-        .nest("/uploads", files::routes::uploads_router());
+        .nest("/uploads", files::routes::uploads_router())
+        .nest("/notes", notes::routes::router());
 
     let mut app = Router::new()
         .nest("/v1", v1)

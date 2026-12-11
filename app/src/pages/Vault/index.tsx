@@ -89,6 +89,7 @@ import {
 import { useWindowVirtualizer } from "@tanstack/react-virtual";
 import { AnimatePresence, motion } from "motion/react";
 import { CreateFolderModal } from "./components/CreateFolderModal";
+import { FolderInfoModal } from "./components/FolderInfoModal";
 import { Lightbox } from "./components/Lightbox";
 import { MediaTile } from "./components/MediaTile";
 import { MovePickerModal } from "./components/MovePickerModal";
@@ -96,7 +97,7 @@ import { RenameFileModal } from "./components/RenameFileModal";
 import { ShareFolderModal } from "./components/ShareFolderModal";
 import { UserFilterModal } from "./components/UserFilterModal";
 
-type SortOption = "newest" | "name" | "size" | "stale";
+type SortOption = "uploaded" | "newest" | "name" | "size" | "stale";
 type GroupByOption = "none" | "day" | "month";
 type ViewMode = "grid" | "list";
 
@@ -276,7 +277,8 @@ type DropTarget =
   | { kind: "scope"; scope: "public" | "private"; name: string };
 
 const SORT_LABELS: Record<SortOption, string> = {
-  newest: "Terbaru",
+  uploaded: "Baru diunggah",
+  newest: "Tanggal diambil",
   name: "Nama",
   size: "Ukuran",
   stale: "Lama tak dilihat",
@@ -299,7 +301,11 @@ const MONTH_LABEL_FORMATTER = new Intl.DateTimeFormat("id-ID", {
   year: "numeric",
 });
 
-function buildFileGroups(files: FileItem[], groupBy: GroupByOption): FileGroup[] {
+function buildFileGroups(
+  files: FileItem[],
+  groupBy: GroupByOption,
+  sortBy: SortOption
+): FileGroup[] {
   if (groupBy === "none" || files.length === 0) return [];
 
   const now = new Date();
@@ -315,7 +321,7 @@ function buildFileGroups(files: FileItem[], groupBy: GroupByOption): FileGroup[]
   const bucketMap = new Map<string, FileGroup>();
 
   for (const file of files) {
-    const ts = file.takenAt ?? file.createdAt;
+    const ts = sortBy === "uploaded" ? file.createdAt : (file.takenAt ?? file.createdAt);
     const date = new Date(ts);
     const y = date.getFullYear();
     const m = date.getMonth();
@@ -453,9 +459,13 @@ export default function VaultPage() {
 
   const [sortBy, setSortBy] = useState<SortOption>(() => {
     const saved = window.localStorage.getItem("fanvault.sort");
-    return saved === "name" || saved === "size" || saved === "newest" || saved === "stale"
+    return saved === "uploaded" ||
+      saved === "name" ||
+      saved === "size" ||
+      saved === "newest" ||
+      saved === "stale"
       ? saved
-      : "newest";
+      : "uploaded";
   });
   const [groupBy, setGroupBy] = useState<GroupByOption>(() => {
     const saved = window.localStorage.getItem("fanvault.groupBy");
@@ -567,6 +577,7 @@ export default function VaultPage() {
 
   const [lightboxFileId, setLightboxFileId] = useState<string | null>(null);
   const [infoModalFile, setInfoModalFile] = useState<FileItem | null>(null);
+  const [infoModalFolder, setInfoModalFolder] = useState<FolderItem | null>(null);
   const [renamingFile, setRenamingFile] = useState<FileItem | null>(null);
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [editingFolder, setEditingFolder] = useState<FolderItem | null>(null);
@@ -705,7 +716,7 @@ export default function VaultPage() {
     const list = [...rawFolders];
     if (sortBy === "name") {
       list.sort((a, b) => a.name.localeCompare(b.name, "id", { sensitivity: "base" }));
-    } else if (sortBy === "newest") {
+    } else if (sortBy === "newest" || sortBy === "uploaded") {
       list.sort((a, b) => b.updatedAt - a.updatedAt);
     }
     return list;
@@ -713,7 +724,9 @@ export default function VaultPage() {
 
   const files = useMemo(() => {
     const list = [...rawFiles];
-    if (sortBy === "name") {
+    if (sortBy === "uploaded") {
+      list.sort((a, b) => b.createdAt - a.createdAt);
+    } else if (sortBy === "name") {
       list.sort((a, b) => a.name.localeCompare(b.name, "id", { sensitivity: "base" }));
     } else if (sortBy === "size") {
       list.sort((a, b) => b.sizeBytes - a.sizeBytes);
@@ -776,8 +789,9 @@ export default function VaultPage() {
   }, [files, folders, isOthersGroupedView]);
 
   const groupedFiles = useMemo(
-    () => (isOthersGroupedView || groupBy === "none" ? [] : buildFileGroups(files, groupBy)),
-    [files, groupBy, isOthersGroupedView]
+    () =>
+      isOthersGroupedView || groupBy === "none" ? [] : buildFileGroups(files, groupBy, sortBy),
+    [files, groupBy, isOthersGroupedView, sortBy]
   );
 
   const orderedFiles = useMemo(() => {
@@ -2338,6 +2352,13 @@ export default function VaultPage() {
     }
 
     items.push({
+      id: "folder-info",
+      label: "Info detail",
+      icon: <Info className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.6} />,
+      onSelect: () => setInfoModalFolder(folder),
+    });
+
+    items.push({
       id: "toggle-default",
       label: isDefault ? "Batalkan default" : "Jadikan default",
       icon: (
@@ -3041,7 +3062,7 @@ export default function VaultPage() {
                   <div className="px-3 pb-1 pt-0.5 text-[11px] font-medium text-[var(--ink-muted)]">
                     Urutkan
                   </div>
-                  {(["newest", "name", "size", "stale"] as const).map((opt) => {
+                  {(["uploaded", "newest", "name", "size", "stale"] as const).map((opt) => {
                     const active = sortBy === opt;
                     return (
                       <button
@@ -3217,7 +3238,7 @@ export default function VaultPage() {
                     <div className="px-3 pb-1 pt-1 text-[11px] font-medium text-[var(--ink-muted)]">
                       Urutkan
                     </div>
-                    {(["newest", "name", "size", "stale"] as const).map((opt) => {
+                    {(["uploaded", "newest", "name", "size", "stale"] as const).map((opt) => {
                       const active = sortBy === opt;
                       return (
                         <button
@@ -3564,19 +3585,39 @@ export default function VaultPage() {
                   if (row.kind === "group-header") {
                     const group = row.group;
                     const isCollapsed = collapsedGroups.has(group.key);
+                    const groupFileIds = group.files.map((f) => f.id);
+                    const allGroupSelected =
+                      groupFileIds.length > 0 &&
+                      groupFileIds.every((id) => selectedFileIds.has(id));
+                    const handleToggleSelectGroup = () => {
+                      setSelectedFileIds((prev) => {
+                        const next = new Set(prev);
+                        if (allGroupSelected) {
+                          for (const id of groupFileIds) next.delete(id);
+                        } else {
+                          for (const id of groupFileIds) next.add(id);
+                        }
+                        if (next.size === 0 && selectedFolderIds.size === 0) {
+                          setSelectionMode(false);
+                        } else {
+                          setSelectionMode(true);
+                        }
+                        return next;
+                      });
+                    };
                     return (
                       <div
                         key={virtualRow.key}
                         className="absolute left-0 top-0 w-full py-1"
                         style={{ height: 52, transform: `translateY(${topOffset}px)` }}
                       >
-                        <button
-                          type="button"
-                          onClick={() => toggleGroupCollapsed(group.key)}
-                          aria-expanded={!isCollapsed}
-                          className="glass-pill flex h-11 w-full items-center justify-between gap-2 rounded-2xl px-3.5 text-left transition-colors hover:border-[var(--border-strong)]"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
+                        <div className="glass-pill flex h-11 w-full items-center justify-between gap-2 rounded-2xl px-2.5 transition-colors hover:border-[var(--border-strong)] sm:px-3.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleGroupCollapsed(group.key)}
+                            aria-expanded={!isCollapsed}
+                            className="flex min-w-0 flex-1 items-center gap-2 py-1 text-left"
+                          >
                             <ChevronDown
                               className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
                                 isCollapsed
@@ -3588,11 +3629,24 @@ export default function VaultPage() {
                             <span className="truncate text-sm font-semibold text-[var(--ink)]">
                               {group.label}
                             </span>
-                          </div>
-                          <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--ink-muted)]">
-                            {group.files.length} file
-                          </span>
-                        </button>
+                            <span className="shrink-0 rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--ink-muted)]">
+                              {group.files.length}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleToggleSelectGroup}
+                            className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-colors ${
+                              allGroupSelected
+                                ? "bg-[var(--accent)] text-white"
+                                : "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                            }`}
+                          >
+                            <Check className="h-3 w-3" strokeWidth={2.5} />
+                            <span>{allGroupSelected ? "Batal pilih" : "Pilih semua"}</span>
+                          </button>
+                        </div>
                       </div>
                     );
                   }
@@ -3797,6 +3851,14 @@ export default function VaultPage() {
         isDownloading={isDownloading}
         isDeleting={isDeletingFiles || isDeletingFolders}
         onSelectAll={handleSelectAll}
+        onInfo={
+          selectedFolders.length === 1 && selectedFiles.length === 0
+            ? () => {
+              setInfoModalFolder(selectedFolders[0]);
+              clearSelection();
+            }
+            : undefined
+        }
         onMove={() =>
           setMovePickerState({
             open: true,
@@ -3889,6 +3951,11 @@ export default function VaultPage() {
       <FileInfoModal
         file={infoModalFile}
         onClose={() => setInfoModalFile(null)}
+      />
+
+      <FolderInfoModal
+        folder={infoModalFolder}
+        onClose={() => setInfoModalFolder(null)}
       />
 
       <UserFilterModal

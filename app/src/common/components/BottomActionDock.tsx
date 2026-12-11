@@ -3,6 +3,7 @@ import {
   Copy,
   Download,
   FolderInput,
+  Info,
   Scissors,
   Trash2,
   X,
@@ -18,6 +19,7 @@ interface BottomActionDockProps {
   isDownloading: boolean;
   isDeleting: boolean;
   onSelectAll: () => void;
+  onInfo?: () => void;
   onMove: () => void;
   onCopy: () => void;
   onCut: () => void;
@@ -37,6 +39,7 @@ export function BottomActionDock({
   isDownloading,
   isDeleting,
   onSelectAll,
+  onInfo,
   onMove,
   onCopy,
   onCut,
@@ -87,6 +90,20 @@ export function BottomActionDock({
 
             {/* Bottom / Right: Action Buttons (never clipped) */}
             <div className="flex flex-wrap items-center justify-between gap-1.5 md:flex-nowrap md:justify-end">
+              {onInfo && (
+                <button
+                  type="button"
+                  onClick={onInfo}
+                  className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--ink)] transition-colors hover:bg-[var(--border)] active:scale-[0.97] md:flex-none"
+                >
+                  <Info
+                    className="h-4 w-4 shrink-0 text-[var(--accent)]"
+                    strokeWidth={1.6}
+                  />
+                  <span>Info</span>
+                </button>
+              )}
+
               {canMoveOrCut && (
                 <button
                   type="button"
