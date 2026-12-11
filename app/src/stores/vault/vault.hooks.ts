@@ -26,7 +26,7 @@ import type {
   VaultScope,
 } from "./vault.types";
 
-const VAULT_CONTENTS_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const VAULT_CONTENTS_DEDUPE_MS = 2_000;
 const FOLDER_TREE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const USERS_CACHE_KEY = "fanvault.cache.users";
 const USERS_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
@@ -61,11 +61,11 @@ export function useVaultContents(
     swrKey,
     () => vaultService.listContents(scope, folderId, search, uploadedBy),
     {
-      keepPreviousData: true,
+      keepPreviousData: Boolean(search),
       revalidateIfStale: false,
       revalidateOnFocus: false,
       revalidateOnReconnect: false,
-      dedupingInterval: VAULT_CONTENTS_TTL_MS,
+      dedupingInterval: VAULT_CONTENTS_DEDUPE_MS,
       refreshInterval: (latest) =>
         latest?.files.some((f) => f.thumbStatus === "pending") ? 1500 : 0,
     }

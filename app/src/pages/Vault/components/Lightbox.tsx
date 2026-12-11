@@ -89,10 +89,6 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
   const { url: thumbPosterUrl } = useCachedMedia(file.id, "thumb", file.thumbStatus);
   const posterUrl = thumbPosterUrl ?? peekMediaUrl(file.id, "thumb_sm");
   const showLoadingOverlay = !videoSrc || loadingVideo || (mode === "stream" && transcoding);
-  const videoAspect =
-    file.width && file.height && file.width > 0 && file.height > 0
-      ? `${file.width} / ${file.height}`
-      : "16 / 9";
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const blankCheckTimerRef = useRef<number | null>(null);
@@ -250,16 +246,11 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
   return (
     <div
       data-lightbox-media="true"
-      style={
+      className={
         showLoadingOverlay
-          ? {
-            aspectRatio: videoAspect,
-            width: "min(92vw, 720px)",
-            maxHeight: "82vh",
-          }
-          : undefined
+          ? "relative flex h-[min(52vh,340px)] w-[min(88vw,520px)] items-center justify-center overflow-hidden rounded-2xl bg-zinc-950 shadow-2xl ring-1 ring-white/10"
+          : "relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/10"
       }
-      className="relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center overflow-hidden rounded-2xl bg-black/90 shadow-2xl ring-1 ring-white/10"
     >
       {videoSrc && (
         <video
@@ -336,9 +327,11 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
               setLoadingVideo(false);
             }
           }}
-          className={`max-h-[82vh] max-w-[94vw] rounded-2xl bg-black transition-opacity duration-300 ${
-            showLoadingOverlay ? "opacity-0" : "opacity-100"
-          }`}
+          className={
+            showLoadingOverlay
+              ? "pointer-events-none absolute inset-0 h-full w-full opacity-0"
+              : "block max-h-[82vh] max-w-[94vw] rounded-2xl bg-black opacity-100 transition-opacity duration-300"
+          }
         />
       )}
 
@@ -349,25 +342,25 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
               src={posterUrl}
               alt=""
               aria-hidden="true"
-              className="h-full w-full scale-105 object-cover opacity-45 blur-md"
+              className="absolute inset-0 h-full w-full scale-105 object-cover opacity-45 blur-md"
             />
           ) : file.thumbhash ? (
             <ThumbHashCanvas
               hash={file.thumbhash}
-              className="h-full w-full scale-105 object-cover opacity-55 blur-md"
+              className="absolute inset-0 h-full w-full scale-105 object-cover opacity-55 blur-md"
             />
           ) : null}
           <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/35 to-black/50" />
-          <div className="relative z-10 flex flex-col items-center gap-2.5 px-4 text-center">
-            <div className="inline-flex items-center gap-2.5 rounded-full border border-white/15 bg-black/65 px-4 py-2 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
-              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" strokeWidth={2.2} />
-              <span>
+          <div className="relative z-10 flex max-w-[85%] flex-col items-center justify-center gap-2 text-center">
+            <div className="inline-flex items-center justify-center gap-2 rounded-full border border-white/15 bg-black/65 px-4 py-2 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" strokeWidth={2.2} />
+              <span className="truncate">
                 {mode === "stream" && transcoding
-                  ? "Mengonversi video agar kompatibel..."
+                  ? "Mengonversi video..."
                   : "Memuat video..."}
               </span>
             </div>
-            <span className="text-[11px] font-medium tabular-nums text-white/60">
+            <span className="text-[11px] font-medium tabular-nums text-white/65">
               {formatBytes(file.sizeBytes)}
             </span>
           </div>
@@ -377,18 +370,87 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
   );
 }
 
+function AdjacentSlidePreview({
+  file,
+  side,
+}: {
+  file: FileItem;
+  side: "prev" | "next";
+}) {
+  const isImage = file.mediaKind === "image";
+  const isVideo = file.mediaKind === "video";
+  const { url: previewUrl } = useCachedMedia(
+    isImage ? file.id : null,
+    "preview",
+    file.thumbStatus
+  );
+  const { url: videoThumbUrl } = useCachedMedia(
+    isVideo ? file.id : null,
+    "thumb",
+    file.thumbStatus
+  );
+  const imgUrl = isImage
+    ? (peekMediaUrl(file.id, "original") ??
+        previewUrl ??
+        peekMediaUrl(file.id, "thumb") ??
+        peekMediaUrl(file.id, "thumb_sm"))
+    : isVideo
+      ? (videoThumbUrl ?? peekMediaUrl(file.id, "thumb_sm"))
+      : null;
+
+  return (
+    <div
+      aria-hidden="true"
+      style={{
+        transform: side === "prev" ? "translateX(calc(-100% - 16px))" : "translateX(calc(100% + 16px))",
+      }}
+      className="pointer-events-none absolute inset-0 flex items-center justify-center"
+    >
+      {imgUrl ? (
+        <div className="relative flex max-h-[82vh] max-w-[92vw] items-center justify-center">
+          <img
+            src={imgUrl}
+            alt=""
+            decoding="async"
+            draggable={false}
+            className="max-h-[82vh] max-w-[92vw] select-none rounded-xl object-contain"
+          />
+          {isVideo && (
+            <div className="absolute flex h-14 w-14 items-center justify-center rounded-full border border-white/25 bg-black/55 text-white shadow-xl backdrop-blur-md">
+              <Film className="h-6 w-6" strokeWidth={1.75} />
+            </div>
+          )}
+        </div>
+      ) : file.thumbhash ? (
+        <ThumbHashCanvas
+          hash={file.thumbhash}
+          className="max-h-[82vh] max-w-[92vw] rounded-xl object-contain"
+        />
+      ) : (
+        <div className="flex h-40 w-40 items-center justify-center rounded-2xl border border-white/10 bg-white/5 text-white/40">
+          {isVideo ? (
+            <Film className="h-10 w-10" strokeWidth={1.5} />
+          ) : (
+            <FileText className="h-10 w-10" strokeWidth={1.5} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const SLIDE_VARIANTS = {
   enter: (dir: SlideDirection) => ({
-    x: dir * 80,
-    opacity: 0,
+    x: dir === 0 ? 0 : `${dir * 22}%`,
+    opacity: dir === 0 ? 1 : 0.72,
   }),
   center: {
     x: 0,
     opacity: 1,
   },
   exit: (dir: SlideDirection) => ({
-    x: -dir * 80,
-    opacity: 0,
+    x: dir === 0 ? 0 : `${-dir * 22}%`,
+    opacity: dir === 0 ? 1 : 0.4,
   }),
 };
 
@@ -452,6 +514,7 @@ export function Lightbox({
   const backdropPointerDownRef = useRef(false);
   const suppressBackdropClickUntilRef = useRef(0);
   const suppressDoubleClickUntilRef = useRef(0);
+  const swipeCommitTimerRef = useRef<number | null>(null);
 
   const dragRef = useRef<{
     pointerId: number;
@@ -503,6 +566,8 @@ export function Lightbox({
   const activeFileId = activeFile?.id ?? null;
   const hasPrev = index > 0;
   const hasNext = index >= 0 && index < files.length - 1;
+  const prevFile = hasPrev ? files[index - 1] : null;
+  const nextFile = hasNext ? files[index + 1] : null;
 
   const isCompactViewport =
     typeof window !== "undefined" && window.innerWidth < 768;
@@ -693,6 +758,54 @@ export function Lightbox({
     setSlideDirection(1);
     onSelectId(files[index + 1].id);
   }, [files, hasNext, index, onSelectId]);
+
+  const commitSwipeTo = useCallback(
+    (direction: -1 | 1) => {
+      const target = direction === -1 ? prevFile : nextFile;
+      if (!target) {
+        setIsSwipeDragging(false);
+        setSwipeOffset({ x: 0, y: 0 });
+        return;
+      }
+
+      if (swipeCommitTimerRef.current !== null) {
+        window.clearTimeout(swipeCommitTimerRef.current);
+        swipeCommitTimerRef.current = null;
+      }
+
+      const stageWidth = stageRef.current?.clientWidth || window.innerWidth || 360;
+      const travelX = (stageWidth + 16) * (direction === -1 ? 1 : -1);
+
+      // Smoothly glide the 3-slide track until the adjacent photo is dead-center
+      setIsSwipeDragging(false);
+      setSwipeOffset({ x: travelX, y: 0 });
+
+      swipeCommitTimerRef.current = window.setTimeout(() => {
+        swipeCommitTimerRef.current = null;
+        // Disable transition on the exact frame we swap activeId so there is zero blink/jump
+        setSlideDirection(0);
+        setIsSwipeDragging(true);
+        setSwipeOffset({ x: 0, y: 0 });
+        onSelectId(target.id);
+        window.requestAnimationFrame(() => {
+          setIsSwipeDragging(false);
+        });
+      }, 215);
+    },
+    [nextFile, onSelectId, prevFile]
+  );
+
+  const commitSwipeToRef = useRef(commitSwipeTo);
+  commitSwipeToRef.current = commitSwipeTo;
+
+  useEffect(() => {
+    return () => {
+      if (swipeCommitTimerRef.current !== null) {
+        window.clearTimeout(swipeCommitTimerRef.current);
+        swipeCommitTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const requestClose = useCallback(() => {
     if (pushedHistoryRef.current) {
@@ -1213,10 +1326,12 @@ export function Lightbox({
 
         suppressBackdropClickUntilRef.current = Date.now() + 240;
         didDragRef.current = false;
-        setIsSwipeDragging(false);
-        setSwipeOffset({ x: 0, y: 0 });
 
-        if (e.type === "touchcancel") return;
+        if (e.type === "touchcancel") {
+          setIsSwipeDragging(false);
+          setSwipeOffset({ x: 0, y: 0 });
+          return;
+        }
 
         if (sw.axis === "x") {
           const goPrev =
@@ -1228,12 +1343,20 @@ export function Lightbox({
               (dx < -SWIPE_FLICK_MIN_PX && vx < -SWIPE_FLICK_VELOCITY)) &&
             hasNextRef.current;
           if (goPrev) {
-            navigatePrevRef.current();
+            commitSwipeToRef.current(-1);
           } else if (goNext) {
-            navigateNextRef.current();
+            commitSwipeToRef.current(1);
+          } else {
+            setIsSwipeDragging(false);
+            setSwipeOffset({ x: 0, y: 0 });
           }
         } else if (sw.axis === "y" && dy > SWIPE_DISMISS_THRESHOLD_PX) {
+          setIsSwipeDragging(false);
+          setSwipeOffset({ x: 0, y: 0 });
           requestCloseRef.current();
+        } else {
+          setIsSwipeDragging(false);
+          setSwipeOffset({ x: 0, y: 0 });
         }
       } else {
         setIsSwipeDragging(false);
@@ -1254,16 +1377,20 @@ export function Lightbox({
     };
   }, [hasActiveFile]);
 
-  // Prefetch neighbor HD previews in the background so Next/Prev swipe is instant
+  // Prefetch neighbor HD previews (+/- 2) in the background so rapid swiping feels like a local gallery
   useEffect(() => {
     if (!activeFile) return;
-    if (hasNext && files[index + 1]?.mediaKind === "image") {
-      prefetchMedia(files[index + 1].id, "preview");
+    const neighborOffsets = [1, -1, 2, -2];
+    for (const offset of neighborOffsets) {
+      const candidate = files[index + offset];
+      if (!candidate) continue;
+      if (candidate.mediaKind === "image") {
+        prefetchMedia(candidate.id, "preview");
+      } else if (candidate.mediaKind === "video" && Math.abs(offset) === 1) {
+        prefetchMedia(candidate.id, "thumb");
+      }
     }
-    if (hasPrev && files[index - 1]?.mediaKind === "image") {
-      prefetchMedia(files[index - 1].id, "preview");
-    }
-  }, [activeFile, files, hasNext, hasPrev, index]);
+  }, [activeFile, files, index]);
 
   useEffect(() => {
     if (!activeFile) return;
@@ -1726,10 +1853,14 @@ export function Lightbox({
                   initial="enter"
                   animate="center"
                   exit="exit"
-                  transition={{
-                    x: { type: "spring", stiffness: 420, damping: 36, mass: 0.8 },
-                    opacity: { duration: 0.18, ease: IOS_EASE },
-                  }}
+                  transition={
+                    slideDirection === 0
+                      ? { duration: 0 }
+                      : {
+                        x: { duration: 0.22, ease: IOS_EASE },
+                        opacity: { duration: 0.18, ease: IOS_EASE },
+                      }
+                  }
                   className="relative flex h-full w-full items-center justify-center"
                 >
                   <div
@@ -1740,10 +1871,16 @@ export function Lightbox({
                           : undefined,
                       transition: isSwipeDragging
                         ? "none"
-                        : "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)",
+                        : "transform 210ms cubic-bezier(0.22, 1, 0.36, 1)",
                     }}
                     className="relative flex h-full w-full items-center justify-center"
                   >
+                    {zoom <= 1.01 && prevFile && (
+                      <AdjacentSlidePreview key={`prev-${prevFile.id}`} file={prevFile} side="prev" />
+                    )}
+                    {zoom <= 1.01 && nextFile && (
+                      <AdjacentSlidePreview key={`next-${nextFile.id}`} file={nextFile} side="next" />
+                    )}
                     {activeFile.mediaKind === "image" ? (
                       <div
                         onDoubleClick={handleImageDoubleClick}
