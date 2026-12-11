@@ -1,10 +1,196 @@
 import type React from "react";
 import { useState } from "react";
-import { Check, File, FileText, Film } from "lucide-react";
+import { Check, Film, Music } from "lucide-react";
 import { ThumbHashCanvas } from "@components/ThumbHashCanvas";
 import { useLongPress } from "@hooks/useLongPress";
 import { buildMediaUrl, evictMedia, peekMediaUrl, useCachedMedia, type FileItem } from "@stores/index";
 import { formatBytes, formatShortDate } from "@utils/format";
+
+interface FileTypeAppearance {
+  label: string;
+  bgClass: string;
+  foldClass: string;
+  textClass: string;
+  isAudio?: boolean;
+}
+
+function getFileTypeAppearance(ext: string): FileTypeAppearance {
+  switch (ext) {
+    case "PDF":
+      return {
+        label: "PDF",
+        bgClass: "bg-rose-500/15 border-rose-500/30",
+        foldClass: "border-rose-500/30 bg-rose-500/20",
+        textClass: "text-rose-500 dark:text-rose-400",
+      };
+    case "XLSX":
+    case "XLS":
+    case "CSV":
+    case "TSV":
+    case "ODS":
+      return {
+        label: ext,
+        bgClass: "bg-emerald-500/15 border-emerald-500/30",
+        foldClass: "border-emerald-500/30 bg-emerald-500/20",
+        textClass: "text-emerald-600 dark:text-emerald-400",
+      };
+    case "DOCX":
+    case "DOC":
+    case "RTF":
+      return {
+        label: ext,
+        bgClass: "bg-blue-500/15 border-blue-500/30",
+        foldClass: "border-blue-500/30 bg-blue-500/20",
+        textClass: "text-blue-600 dark:text-blue-400",
+      };
+    case "PPTX":
+    case "PPT":
+      return {
+        label: ext,
+        bgClass: "bg-orange-500/15 border-orange-500/30",
+        foldClass: "border-orange-500/30 bg-orange-500/20",
+        textClass: "text-orange-600 dark:text-orange-400",
+      };
+    case "MP3":
+    case "M4A":
+    case "WAV":
+    case "OGG":
+    case "FLAC":
+    case "AAC":
+    case "OPUS":
+      return {
+        label: ext,
+        bgClass: "bg-purple-500/15 border-purple-500/30",
+        foldClass: "border-purple-500/30 bg-purple-500/20",
+        textClass: "text-purple-600 dark:text-purple-400",
+        isAudio: true,
+      };
+    case "ZIP":
+    case "RAR":
+    case "7Z":
+    case "TAR":
+    case "GZ":
+      return {
+        label: ext,
+        bgClass: "bg-amber-500/15 border-amber-500/30",
+        foldClass: "border-amber-500/30 bg-amber-500/20",
+        textClass: "text-amber-600 dark:text-amber-400",
+      };
+    case "JSON":
+    case "XML":
+    case "YAML":
+    case "YML":
+    case "JS":
+    case "TS":
+    case "TSX":
+    case "PY":
+    case "RS":
+    case "HTML":
+    case "CSS":
+    case "SQL":
+      return {
+        label: ext,
+        bgClass: "bg-indigo-500/15 border-indigo-500/30",
+        foldClass: "border-indigo-500/30 bg-indigo-500/20",
+        textClass: "text-indigo-600 dark:text-indigo-400",
+      };
+    case "TXT":
+    case "MD":
+    case "LOG":
+    case "INI":
+    case "TOML":
+      return {
+        label: ext,
+        bgClass: "bg-sky-500/15 border-sky-500/30",
+        foldClass: "border-sky-500/30 bg-sky-500/20",
+        textClass: "text-sky-600 dark:text-sky-400",
+      };
+    default:
+      return {
+        label: ext || "FILE",
+        bgClass: "bg-zinc-500/12 border-zinc-400/30",
+        foldClass: "border-zinc-400/30 bg-zinc-500/15",
+        textClass: "text-[var(--ink-secondary)]",
+      };
+  }
+}
+
+function FileTypeIcon({
+  mediaKind,
+  extLabel,
+  size = "md",
+}: {
+  mediaKind: FileItem["mediaKind"];
+  extLabel: string;
+  size?: "sm" | "md" | "list";
+}) {
+  if (mediaKind === "video") {
+    return (
+      <div
+        className={`flex items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] ${
+          size === "sm" ? "h-8 w-8 rounded-lg" : size === "list" ? "h-11 w-11" : "h-12 w-12"
+        }`}
+      >
+        <Film
+          className={size === "sm" ? "h-4 w-4" : size === "list" ? "h-5 w-5" : "h-6 w-6"}
+          strokeWidth={1.7}
+        />
+      </div>
+    );
+  }
+
+  const style = getFileTypeAppearance(extLabel);
+  const boxClass =
+    size === "sm"
+      ? "h-8 w-7 rounded-md"
+      : size === "list"
+        ? "h-10 w-8 rounded-lg"
+        : "h-13 w-11 rounded-xl";
+  const foldSize = size === "sm" ? "h-2 w-2" : size === "list" ? "h-2.5 w-2.5" : "h-3 w-3";
+  const labelSize =
+    size === "sm"
+      ? "text-[7px]"
+      : size === "list"
+        ? "text-[8px]"
+        : style.label.length >= 4
+          ? "text-[9px]"
+          : "text-[10px]";
+
+  return (
+    <div
+      className={`relative flex shrink-0 flex-col items-center justify-end overflow-hidden border ${boxClass} ${style.bgClass} ${style.textClass}`}
+    >
+      {/* Folded top-right document corner */}
+      <span
+        aria-hidden="true"
+        className={`absolute right-0 top-0 rounded-bl-sm border-b border-l ${foldSize} ${style.foldClass}`}
+      />
+      {style.isAudio ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-0.5 pt-1">
+          <Music
+            className={size === "sm" ? "h-3 w-3" : "h-4 w-4"}
+            strokeWidth={2}
+          />
+          <span className={`font-bold uppercase leading-none tracking-tight ${labelSize}`}>
+            {style.label}
+          </span>
+        </div>
+      ) : (
+        <div className="flex w-full flex-1 flex-col items-center justify-center gap-1 px-1 pt-1.5">
+          {size !== "sm" && (
+            <div className="flex w-3/4 flex-col gap-[2px] opacity-35">
+              <span className="h-[1.5px] w-full rounded-full bg-current" />
+              <span className="h-[1.5px] w-2/3 rounded-full bg-current" />
+            </div>
+          )}
+          <span className={`font-extrabold uppercase leading-none tracking-tight ${labelSize}`}>
+            {style.label}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface MediaTileProps {
   file: FileItem;
@@ -66,18 +252,8 @@ export function MediaTile({
   const dotIdx = file.name.lastIndexOf(".");
   const fileExtLabel =
     dotIdx > 0 && dotIdx < file.name.length - 1
-      ? file.name.slice(dotIdx + 1).toUpperCase().slice(0, 5)
+      ? file.name.slice(dotIdx + 1).toUpperCase().slice(0, 4)
       : "";
-  const docBadgeClass =
-    fileExtLabel === "PDF"
-      ? "bg-rose-500/15 text-rose-500"
-      : fileExtLabel === "XLSX" || fileExtLabel === "XLS" || fileExtLabel === "CSV"
-        ? "bg-emerald-500/15 text-emerald-500"
-        : fileExtLabel === "DOCX" || fileExtLabel === "DOC"
-          ? "bg-blue-500/15 text-blue-500"
-          : fileExtLabel === "MP3" || fileExtLabel === "M4A" || fileExtLabel === "WAV"
-            ? "bg-purple-500/15 text-purple-500"
-            : "bg-[var(--accent-soft)] text-[var(--accent)]";
 
   const handleImgRef = (el: HTMLImageElement | null) => {
     if (el && thumbUrl && el.complete && el.naturalWidth > 0 && decodedUrl !== thumbUrl) {
@@ -171,14 +347,8 @@ export function MediaTile({
                 )}
               </>
             ) : (
-              <div className="flex h-full w-full items-center justify-center text-[var(--accent)]">
-                {file.mediaKind === "video" ? (
-                  <Film className="h-5 w-5" strokeWidth={1.6} />
-                ) : file.mediaKind === "document" ? (
-                  <FileText className="h-5 w-5" strokeWidth={1.6} />
-                ) : (
-                  <File className="h-5 w-5" strokeWidth={1.6} />
-                )}
+              <div className="flex h-full w-full items-center justify-center">
+                <FileTypeIcon mediaKind={file.mediaKind} extLabel={fileExtLabel} size="list" />
               </div>
             )}
           </div>
@@ -277,50 +447,22 @@ export function MediaTile({
             ))}
         </>
       ) : isDense ? (
-        <div className="glass-card flex h-full w-full flex-col items-center justify-center gap-1 p-1.5 text-center">
-          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent)]">
-            {file.mediaKind === "video" ? (
-              <Film className="h-3.5 w-3.5" strokeWidth={1.7} />
-            ) : file.mediaKind === "document" ? (
-              <FileText className="h-3.5 w-3.5" strokeWidth={1.7} />
-            ) : (
-              <File className="h-3.5 w-3.5" strokeWidth={1.7} />
-            )}
-          </div>
+        <div
+          title={file.name}
+          className="glass-card flex h-full w-full flex-col items-center justify-center gap-1 p-1.5 text-center"
+        >
+          <FileTypeIcon mediaKind={file.mediaKind} extLabel={fileExtLabel} size="sm" />
           <p className="w-full truncate text-[10px] font-medium leading-tight text-[var(--ink)]">
             {file.name}
           </p>
         </div>
       ) : (
-        <div className="glass-card flex h-full w-full flex-col items-center justify-between p-3 text-center">
-          <div className="flex flex-1 flex-col items-center justify-center gap-1.5">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
-              {file.mediaKind === "video" ? (
-                <Film className="h-6 w-6" strokeWidth={1.6} />
-              ) : file.mediaKind === "document" ? (
-                <FileText className="h-6 w-6" strokeWidth={1.6} />
-              ) : (
-                <File className="h-6 w-6" strokeWidth={1.6} />
-              )}
-            </div>
-            {file.mediaKind === "video" ? (
-              <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
-                Video
-              </span>
-            ) : fileExtLabel ? (
-              <span
-                className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wide ${docBadgeClass}`}
-              >
-                {fileExtLabel}
-              </span>
-            ) : null}
-          </div>
-          <div className="w-full">
-            <p className="truncate text-xs font-medium text-[var(--ink)]">{file.name}</p>
-            <p className="mt-0.5 text-[11px] tabular-nums text-[var(--ink-muted)]">
-              {formatBytes(file.sizeBytes)}
-            </p>
-          </div>
+        <div
+          title={file.name}
+          className="glass-card flex h-full w-full flex-col items-center justify-center gap-2 p-2.5 text-center"
+        >
+          <FileTypeIcon mediaKind={file.mediaKind} extLabel={fileExtLabel} size="md" />
+          <p className="w-full truncate text-xs font-medium text-[var(--ink)]">{file.name}</p>
         </div>
       )}
 
