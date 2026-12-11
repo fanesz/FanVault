@@ -86,6 +86,14 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
   const [attemptKey, setAttemptKey] = useState(0);
 
+  const { url: thumbPosterUrl } = useCachedMedia(file.id, "thumb", file.thumbStatus);
+  const posterUrl = thumbPosterUrl ?? peekMediaUrl(file.id, "thumb_sm");
+  const showLoadingOverlay = !videoSrc || loadingVideo || (mode === "stream" && transcoding);
+  const videoAspect =
+    file.width && file.height && file.width > 0 && file.height > 0
+      ? `${file.width} / ${file.height}`
+      : "16 / 9";
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const blankCheckTimerRef = useRef<number | null>(null);
   const tokenRetriedRef = useRef(false);
@@ -242,17 +250,30 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
   return (
     <div
       data-lightbox-media="true"
-      className="relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center"
+      style={
+        showLoadingOverlay
+          ? {
+            aspectRatio: videoAspect,
+            width: "min(92vw, 720px)",
+            maxHeight: "82vh",
+          }
+          : undefined
+      }
+      className="relative inline-flex max-h-[82vh] max-w-[94vw] items-center justify-center overflow-hidden rounded-2xl bg-black/90 shadow-2xl ring-1 ring-white/10"
     >
-      {videoSrc ? (
+      {videoSrc && (
         <video
           ref={videoRef}
           key={`${file.id}:${mode}:${attemptKey}`}
           src={videoSrc}
+          poster={posterUrl ?? undefined}
           preload="metadata"
-          controls
+          controls={!showLoadingOverlay}
           autoPlay
           playsInline
+          onLoadedData={() => {
+            setLoadingVideo(false);
+          }}
           onLoadedMetadata={() => {
             setLoadingVideo(false);
           }}
@@ -315,23 +336,40 @@ function LightboxVideoPlayer({ file, onDownload }: LightboxVideoPlayerProps) {
               setLoadingVideo(false);
             }
           }}
-          className="max-h-[82vh] max-w-[94vw] rounded-xl bg-black"
+          className={`max-h-[82vh] max-w-[94vw] rounded-2xl bg-black transition-opacity duration-300 ${
+            showLoadingOverlay ? "opacity-0" : "opacity-100"
+          }`}
         />
-      ) : (
-        <div className="flex h-48 w-64 items-center justify-center rounded-xl bg-black/60">
-          <Loader2 className="h-6 w-6 animate-spin text-white/75" strokeWidth={2} />
-        </div>
       )}
-      {videoSrc && loadingVideo && !(mode === "stream" && transcoding) && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/30">
-          <Loader2 className="h-7 w-7 animate-spin text-white/85" strokeWidth={2} />
-        </div>
-      )}
-      {mode === "stream" && transcoding && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/45">
-          <div className="inline-flex items-center gap-2.5 rounded-full border border-white/15 bg-black/75 px-4 py-2.5 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
-            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" strokeWidth={2} />
-            <span>Mengonversi format video agar kompatibel...</span>
+
+      {showLoadingOverlay && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden rounded-2xl bg-zinc-950">
+          {posterUrl ? (
+            <img
+              src={posterUrl}
+              alt=""
+              aria-hidden="true"
+              className="h-full w-full scale-105 object-cover opacity-45 blur-md"
+            />
+          ) : file.thumbhash ? (
+            <ThumbHashCanvas
+              hash={file.thumbhash}
+              className="h-full w-full scale-105 object-cover opacity-55 blur-md"
+            />
+          ) : null}
+          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/35 to-black/50" />
+          <div className="relative z-10 flex flex-col items-center gap-2.5 px-4 text-center">
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-white/15 bg-black/65 px-4 py-2 text-xs font-medium text-white shadow-xl backdrop-blur-xl sm:text-sm">
+              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" strokeWidth={2.2} />
+              <span>
+                {mode === "stream" && transcoding
+                  ? "Mengonversi video agar kompatibel..."
+                  : "Memuat video..."}
+              </span>
+            </div>
+            <span className="text-[11px] font-medium tabular-nums text-white/60">
+              {formatBytes(file.sizeBytes)}
+            </span>
           </div>
         </div>
       )}
